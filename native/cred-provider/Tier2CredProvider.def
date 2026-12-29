@@ -1,0 +1,4 @@
+LIBRARY Tier2CredProvider
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE

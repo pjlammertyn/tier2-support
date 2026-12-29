@@ -1,0 +1,15 @@
+{
+  "recommendations": [
+    "golang.go",
+    "runem.lit-plugin",
+    "tamasfe.even-better-toml",
+    "ms-vscode.powershell",
+    "redhat.vscode-yaml",
+    "gitlab.gitlab-workflow",
+    "ms-azuretools.vscode-containers",
+    "mikestead.dotenv",
+    "qwtel.sqlite-viewer",
+    "bierner.markdown-mermaid",
+    "google.google-antigravity"
+  ]
+}

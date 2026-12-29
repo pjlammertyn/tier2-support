@@ -1,0 +1,6 @@
+- A active 'approved maintenance session' should not have the 'open viewer' button in the active Sessions pane, but a disabled 'connected' button
+- The "Inject temporary unlock credential for AZO\cow-user on Windows Lock/Logon screen" button, should also pass the Enter, otherwise a support account can see the password if he clicks the eye in Windows unlock screen
+- Add new Group button
+- Add new Policy should have a dropdown with all the groups
+- Integrated tier2-support with Impublico, so that unattended sessions can unlock the Impublico screen.
+- hide/show the emergency kill switch button behind a config variable

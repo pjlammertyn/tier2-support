@@ -1,0 +1,99 @@
+# Tier2 Support Endpoint Agent — Reference Configuration
+# Copy to configs/agent.toml (gitignored) for local dev and point TIER2_AGENT_CONFIG=./configs/agent.toml in .env.
+#
+# Quick Local Development overrides (when copying to configs/agent.toml):
+#   - [console]: point base_url/ws_url/udp_relay to your dev console (e.g. https://LT-INF-16.azo.lan:8443)
+#   - [identity]: ca_cert_path = "dist\\dev-certs\\ca.crt"
+#   - [tailremote]: bin_path = "cmd\\tier2-agent\\assets\\tailremote.exe", plus expected_sha256 & expected_signer_thumbprint
+#   - [ui]: set language, organization_name, logo_path, and optional [ui.texts] overrides
+
+[console]
+# Env overrides: TIER2_AGENT_CONSOLE_BASE_URL, TIER2_AGENT_CONSOLE_WS_URL, TIER2_AGENT_CONSOLE_UDP_RELAY
+base_url = "https://tier2.internal.lan"
+ws_url = "wss://tier2.internal.lan/ws/agent"
+udp_relay = "tier2.internal.lan:3478"
+
+[identity]
+# Env overrides: TIER2_AGENT_MACHINE_ID, TIER2_AGENT_CLIENT_CERT_PATH,
+#                TIER2_AGENT_CLIENT_KEY_PATH, TIER2_AGENT_CA_CERT_PATH
+machine_id = "550e8400-e29b-41d4-a716-446655440000"
+client_cert_path = "C:\\ProgramData\\Tier2Support\\agent.crt"
+client_key_path = "C:\\ProgramData\\Tier2Support\\agent.key"
+ca_cert_path = "C:\\ProgramData\\Tier2Support\\ca.crt"
+
+[tailremote]
+# Env overrides: TIER2_AGENT_TAILREMOTE_BIN_PATH, TIER2_AGENT_TAILREMOTE_EXPECTED_SHA256,
+#                TIER2_AGENT_TAILREMOTE_EXPECTED_SIGNER_THUMBPRINT, TIER2_AGENT_TAILREMOTE_EXTRACT_EMBEDDED_IF_MISSING
+bin_path = "C:\\Program Files\\TailRemote\\tailremote.exe"
+expected_sha256 = "<pinned-hex-sha256>"
+expected_signer_thumbprint = "<authenticode-thumbprint>"
+extract_embedded_if_missing = true
+
+[policy]
+# Env overrides: TIER2_AGENT_POLICY_MAX_SESSION_MINUTES, TIER2_AGENT_POLICY_IDLE_TIMEOUT_MINUTES,
+#                TIER2_AGENT_POLICY_UNATTENDED_APPROVAL_TIMEOUT_SECONDS,
+#                TIER2_AGENT_POLICY_UNATTENDED_POST_SESSION_COOLDOWN_SECONDS,
+#                TIER2_AGENT_POLICY_MAX_USER_WINDOW_HOURS
+max_session_minutes = 60
+idle_timeout_minutes = 15
+unattended_approval_timeout_seconds = 120
+unattended_post_session_cooldown_seconds = 30
+max_user_window_hours = 24
+
+[logging]
+# Env override: TIER2_AGENT_LOGGING_VERBOSE
+verbose = false
+
+[ui]
+# Endpoint popup language: "nl" | "fr" | "en" (built-in fallback is "en")
+# Env overrides: TIER2_AGENT_UI_LANGUAGE, TIER2_AGENT_UI_ORGANIZATION_NAME, TIER2_AGENT_UI_LOGO_PATH
+# Note: Console GUI/TOML branding takes precedence when connected via SYNC_BRANDING.
+language = "nl"
+#
+# Logo requirements:
+#   - Formats:     PNG, JPEG, or static WebP (transparent PNG/WebP supported; SVG and animated WebP rejected)
+#   - Limits:      max 512 KB file size, max 4096x4096 px
+#   - Recommended: ~3:1 landscape transparent PNG/WebP around 360x110 px (aspect-ratio scaled into 155x52 popups
+#                  and 86x28 active session banner)
+#   - Paths:       relative logo_path resolves relative to agent.toml first, then working directory
+# organization_name = "My Org"
+# logo_path = "C:\\ProgramData\\Tier2Support\\logo.png"
+
+# [ui.texts]
+# All non-empty fields override the localized defaults for the selected language; "{org}" expands to organization_name.
+#
+# --- Attended Consent Dialog ---
+# consent_window_title = "{org} — Verzoek voor hulp op afstand"
+# badge_support = "IT SUPPORT"
+# consent_heading = "Verzoek voor hulp op afstand"
+# consent_subtitle = "{org} IT Support vraagt toegang om mee te kijken en te helpen op deze computer."
+# label_technician = "TECHNICUS"
+# label_ticket_ref = "TICKETREF"
+# fallback_tech = "IT-medewerker"
+# countdown_fmt = "Automatisch geweigerd over %ds" # Supports %d or {n}
+# btn_decline = "Weigeren"
+# btn_allow = "Toegang geven"
+#
+# --- Unattended Maintenance Window Dialog ---
+# unattended_window_title = "{org} — Onderhoudsvenster op afstand"
+# badge_maintenance = "ONDERHOUD"
+# unattended_heading = "Aanvraag onderhoud zonder toezicht"
+# unattended_subtitle = "Geef tijdelijk toestemming voor IT-onderhoud wanneer u niet aan uw bureau zit. Pas indien nodig het tijdstip aan."
+# label_reason = "REDEN"
+# fallback_reason = "Gepland IT-onderhoud"
+# label_ticket_prefix = "TICKET: "
+# schedule_heading = "TOEGESTAAN TIJDSVENSTER"
+# max_window_fmt = "Max. venster: %du" # Supports %d or {n}
+# label_window_start = "Start venster"
+# label_window_end = "Einde venster"
+# btn_approve_window = "Venster goedkeuren"
+# invalid_window_title = "Ongeldig onderhoudsvenster"
+# invalid_window_fmt = "Het eindtijdstip moet na het starttijdstip liggen en binnen maximaal %d uur." # Supports %d or {n}
+#
+# --- Active Session Top Banner ---
+# banner_window_title = "{org} Tier2 Support"
+# banner_attended_fmt = "IT Support  •  %s  •  %s"       # Supports 2x %s or {tech} / {ref}
+# banner_unattended_fmt = "Onderhoud op afstand  •  %s  •  %s" # Supports 2x %s or {tech} / {ref}
+# banner_status_approved = "Goedgekeurd"
+# banner_status_connected = "Verbonden"
+# btn_banner_disconnect = "Verbreken"

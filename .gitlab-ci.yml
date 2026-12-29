@@ -1,0 +1,273 @@
+# Workflow block ensures pipelines are created for pushes, schedules, MRs, and API rebuild triggers
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      variables:
+        SAST_DISABLED: 'true'
+        SECRET_DETECTION_DISABLED: 'true'
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "api"'
+
+include:
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+  - template: Jobs/SAST.gitlab-ci.yml
+
+stages:
+  - security-supply-chain
+  - build
+  - container-scan
+  - upstream-watch
+  - report-security
+
+variables:
+  # Digest-pinned container images (with exact version tags in comments for auditability)
+  GO_IMAGE: "docker.io/library/golang@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd" # golang:1.26.12-alpine3.25
+  NODE_IMAGE: "docker.io/library/node@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498" # node:22.24.0-alpine3.25
+  PODMAN_IMAGE: "quay.io/containers/podman@sha256:c88a52802ec7a10ba310910dd741608ec9f37f6c6b5c8c68ee7a06beca90ac9f" # quay.io/containers/podman:v6.2.1
+  TRIVY_IMAGE: "docker.io/aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36" # aquasec/trivy:0.77.0
+  ALPINE_IMAGE: "docker.io/library/alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab" # alpine:3.21.10
+
+  GOPATH: "$CI_PROJECT_DIR/.go"
+  PODMAN_TLS_VERIFY: "true"
+  CONSOLE_IMAGE: "${CI_REGISTRY_IMAGE}/tier2-console:${CI_COMMIT_SHORT_SHA}"
+  CONSOLE_IMAGE_LATEST: "${CI_REGISTRY_IMAGE}/tier2-console:latest"
+
+  # Upstream TailRemote release pinning (https://github.com/LewisOrton/tailremote/releases/tag/v2.1.0)
+  TAILREMOTE_REPO: "LewisOrton/tailremote"
+  TAILREMOTE_PINNED_VERSION: "2.1.0"
+  TAILREMOTE_PINNED_ZIP_SHA256: "67fe36f4b7b845783349549b4cbf426e1db182439bc975a5def16dafd417dab6" # TailRemote-windows-x64.zip
+  TAILREMOTE_PINNED_SHA256: "907809f023328f4616795791692563682f656bcf1f54c932d791218c419c904e"     # TailRemote/TailRemote.exe
+
+.standard_rules: &standard_rules
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH || $CI_COMMIT_REF_NAME == "main")'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$REBUILD_FROM_CVE_SCAN == "true"'
+
+.go_cache: &go_cache
+  cache:
+    key:
+      files:
+        - go.mod
+        - go.sum
+    paths:
+      - .go/pkg/mod/
+    policy: pull-push
+
+secret_detection:
+  <<: *standard_rules
+
+# 1. Supply Chain, Dependency & Static Security Analysis (CyFun PR.PS / DE.CM)
+go-vuln-and-sast:
+  stage: security-supply-chain
+  image: $GO_IMAGE
+  <<: *go_cache
+  before_script:
+    - go install golang.org/x/vuln/cmd/govulncheck@latest
+    - go install github.com/securego/gosec/v2/cmd/gosec@latest
+    - go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@latest
+  script:
+    - go mod verify
+    - go vet ./...
+    - CGO_ENABLED=0 go test -v ./...
+    - $GOPATH/bin/govulncheck -json ./... > govulncheck.json || true
+    - $GOPATH/bin/govulncheck ./...
+    - $GOPATH/bin/gosec -exclude-generated -fmt sarif -out gl-sast-report.sarif ./...
+    - $GOPATH/bin/cyclonedx-gomod mod -json -output sbom-go.cdx.json
+  artifacts:
+    when: always
+    paths:
+      - govulncheck.json
+      - gl-sast-report.sarif
+      - sbom-go.cdx.json
+    expire_in: 30 days
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH || $CI_COMMIT_REF_NAME == "main")'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$REBUILD_FROM_CVE_SCAN == "true"'
+
+web-supply-chain-audit:
+  stage: security-supply-chain
+  image: $NODE_IMAGE
+  script:
+    - cd web
+    - npm ci --ignore-scripts
+    - npm run build
+    - npm audit --audit-level=high
+    - npx @cyclonedx/cyclonedx-npm --output-file ../sbom-web.cdx.json
+  artifacts:
+    when: always
+    paths:
+      - sbom-web.cdx.json
+    expire_in: 30 days
+  <<: *standard_rules
+
+# 2. Build Podman Container for tier2-console
+build-console-podman:
+  stage: build
+  image: $PODMAN_IMAGE
+  needs:
+    - job: go-vuln-and-sast
+      artifacts: false
+    - job: web-supply-chain-audit
+      artifacts: false
+  script:
+    - echo "${CI_REGISTRY_PASSWORD}" | podman login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
+    - podman build --pull-always --no-cache --isolation=chroot --layers -f Containerfile -t "${CONSOLE_IMAGE}" -t "${CONSOLE_IMAGE_LATEST}" .
+    - podman push "${CONSOLE_IMAGE}"
+    - |
+      if [ "${CI_COMMIT_BRANCH}" = "${CI_DEFAULT_BRANCH}" ] || [ "${CI_COMMIT_BRANCH}" = "main" ]; then
+        podman push "${CONSOLE_IMAGE_LATEST}"
+      fi
+  <<: *standard_rules
+
+# 3. Cross-Compile tier2-agent.exe with Embedded Verified TailRemote
+build-windows-agent:
+  stage: build
+  image: $GO_IMAGE
+  <<: *go_cache
+  needs:
+    - job: go-vuln-and-sast
+      artifacts: false
+  before_script:
+    - apk add --no-cache curl unzip
+  script:
+    - mkdir -p cmd/tier2-agent/assets dist
+    # Fetch pinned TailRemote zip release, verify zip & extracted TailRemote.exe SHA-256 before embedding
+    - curl -fsSL "https://github.com/${TAILREMOTE_REPO}/releases/download/v${TAILREMOTE_PINNED_VERSION}/TailRemote-windows-x64.zip" -o tailremote.zip
+    - echo "${TAILREMOTE_PINNED_ZIP_SHA256}  tailremote.zip" | sha256sum -c -
+    - unzip -p tailremote.zip TailRemote/TailRemote.exe > cmd/tier2-agent/assets/tailremote.exe
+    - mkdir -p /tmp/tr-unpack
+    - unzip -q -o tailremote.zip "TailRemote/[Ww]eb/*" -d /tmp/tr-unpack
+    - cp -r /tmp/tr-unpack/TailRemote/* cmd/tier2-agent/assets/
+    - rm -rf /tmp/tr-unpack tailremote.zip
+    - echo "${TAILREMOTE_PINNED_SHA256}  cmd/tier2-agent/assets/tailremote.exe" | sha256sum -c -
+    - |
+      GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
+        -trimpath \
+        -ldflags="-s -w -X main.Version=${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}" \
+        -o dist/tier2-agent-windows-amd64.exe ./cmd/tier2-agent
+    - sha256sum dist/tier2-agent-windows-amd64.exe > dist/tier2-agent-windows-amd64.exe.sha256
+  artifacts:
+    paths:
+      - dist/tier2-agent-windows-amd64.exe
+      - dist/tier2-agent-windows-amd64.exe.sha256
+      - cmd/tier2-agent/assets/tailremote.exe
+    expire_in: 30 days
+  <<: *standard_rules
+
+# 4. Container, Lockfile & Binary CVE Scan + JUnit & SBOM Reports via Trivy
+trivy-cve-scan:
+  stage: container-scan
+  image:
+    name: $TRIVY_IMAGE
+    entrypoint: [""]
+  needs:
+    - job: build-console-podman
+      optional: true
+    - job: build-windows-agent
+      optional: true
+      artifacts: true
+  variables:
+    TRIVY_USERNAME: "${CI_REGISTRY_USER}"
+    TRIVY_PASSWORD: "${CI_REGISTRY_PASSWORD}"
+  script:
+    # A. Scan repository lockfiles (go.mod/go.sum & web/package-lock.json) -> JSON + JUnit XML
+    - trivy fs --scanners vuln --exit-code 0 --severity HIGH,CRITICAL --format json -o trivy-deps.json .
+    - trivy fs --scanners vuln --exit-code 0 --severity HIGH,CRITICAL --format template --template "@/contrib/junit.tpl" -o junit-deps.xml .
+
+    # B. Scan container image OS packages -> JSON, SBOM & JUnit XML
+    - trivy image --scanners vuln --pkg-types os --exit-code 0 --ignore-unfixed --severity HIGH,CRITICAL --format json -o trivy-container.json "${CS_IMAGE}"
+    - trivy image --format cyclonedx --output sbom-console-image.cdx.json "${CS_IMAGE}"
+    - trivy image --scanners vuln --pkg-types os --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL --format template --template "@/contrib/junit.tpl" -o junit-container.xml "${CS_IMAGE}"
+
+    # C. Scan built Windows agent artifacts when present
+    - if [ -d dist ]; then trivy fs --exit-code 1 --severity HIGH,CRITICAL dist/; fi
+  artifacts:
+    when: always
+    paths:
+      - trivy-deps.json
+      - trivy-container.json
+      - sbom-console-image.cdx.json
+    reports:
+      junit:
+        - junit-deps.xml
+        - junit-container.xml
+    expire_in: 30 days
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      variables:
+        CS_IMAGE: "${CONSOLE_IMAGE_LATEST}"
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH || $CI_COMMIT_REF_NAME == "main")'
+      variables:
+        CS_IMAGE: "${CONSOLE_IMAGE}"
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      variables:
+        CS_IMAGE: "${CONSOLE_IMAGE}"
+    - if: '$REBUILD_FROM_CVE_SCAN == "true"'
+      variables:
+        CS_IMAGE: "${CONSOLE_IMAGE}"
+
+# 5. Scheduled Upstream TailRemote Release Watcher (Run via GitLab Scheduled Pipeline)
+check-upstream-tailremote:
+  stage: upstream-watch
+  image: $ALPINE_IMAGE
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  before_script:
+    - apk add --no-cache curl jq unzip
+  script:
+    - |
+      LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/${TAILREMOTE_REPO}/releases/latest" | jq -r '.tag_name' | sed 's/^v//')
+      echo "Pinned TailRemote version: ${TAILREMOTE_PINNED_VERSION}"
+      echo "Latest upstream version:   ${LATEST_TAG}"
+      if [ "${LATEST_TAG}" != "${TAILREMOTE_PINNED_VERSION}" ]; then
+        curl -fsSL "https://github.com/${TAILREMOTE_REPO}/releases/download/v${LATEST_TAG}/TailRemote-windows-x64.zip" -o "TailRemote-${LATEST_TAG}-windows-x64.zip"
+        curl -fsSL "https://github.com/${TAILREMOTE_REPO}/releases/download/v${LATEST_TAG}/TailRemote-windows-x64.zip.sha256" -o "TailRemote-${LATEST_TAG}-windows-x64.zip.sha256"
+        curl -fsSL "https://github.com/${TAILREMOTE_REPO}/releases/download/v${LATEST_TAG}/SHA256SUMS.txt" -o "SHA256SUMS-${LATEST_TAG}.txt"
+        ZIP_SHA256=$(sha256sum "TailRemote-${LATEST_TAG}-windows-x64.zip" | awk '{print $1}')
+        EXE_SHA256=$(unzip -p "TailRemote-${LATEST_TAG}-windows-x64.zip" TailRemote/TailRemote.exe | sha256sum | awk '{print $1}')
+        {
+          echo "NEW_TAILREMOTE_RELEASE=${LATEST_TAG}"
+          echo "NEW_TAILREMOTE_ZIP_SHA256=${ZIP_SHA256}"
+          echo "NEW_TAILREMOTE_EXE_SHA256=${EXE_SHA256}"
+        } > upstream-release.env
+        echo "New TailRemote v${LATEST_TAG} staged for admin verification and Console upload."
+        if [ -n "${RELEASE_NOTIFY_WEBHOOK}" ]; then
+          curl -fsSL -X POST -H "Content-Type: application/json" \
+            -d "{\"event\":\"NEW_TAILREMOTE_RELEASE\",\"project\":\"tier2-support\",\"pinned\":\"${TAILREMOTE_PINNED_VERSION}\",\"latest\":\"${LATEST_TAG}\",\"zip_sha256\":\"${ZIP_SHA256}\",\"exe_sha256\":\"${EXE_SHA256}\"}" \
+            "${RELEASE_NOTIFY_WEBHOOK}"
+        fi
+      else
+        echo "TailRemote is up to date."
+      fi
+  artifacts:
+    when: on_success
+    paths:
+      - TailRemote-*-windows-x64.zip*
+      - SHA256SUMS-*.txt
+      - upstream-release.env
+    expire_in: 14 days
+
+# 6. Automated GitLab Security Issue Creator, Resolver & Container Rebuild Trigger
+create-security-issues:
+  stage: report-security
+  image: $NODE_IMAGE
+  when: always
+  needs:
+    - job: go-vuln-and-sast
+      artifacts: true
+    - job: trivy-cve-scan
+      artifacts: true
+    - job: check-upstream-tailremote
+      artifacts: true
+      optional: true
+  variables:
+    NODE_TLS_REJECT_UNAUTHORIZED: "0"
+  script:
+    - node .gitlab/create-cve-issues.mjs
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH || $CI_COMMIT_REF_NAME == "main")'

@@ -1,0 +1,235 @@
+# Tier2 Support Console — Reference Configuration
+# Copy to configs/console.toml (gitignored) and point TIER2_CONSOLE_CONFIG=./configs/console.toml in .env.
+#
+# Quick Local Development overrides (when copying to configs/console.toml):
+#   - [server]: listen_https = "0.0.0.0:8443" (or "127.0.0.1:8443"), listen_udp = "0.0.0.0:3478" (or "127.0.0.1:13478"),
+#               public_host = "localhost" (or LAN FQDN), public_udp_ip = "127.0.0.1" (or LAN IP),
+#               tls_*/agent_ca_* = "dist/dev-certs/..." (from `pki: init-dev`, or "" for HTTP loopback fallback),
+#               enrollment_tokens = ["dev-enroll-token"]
+#   - [storage]: db_path = "dist/dev-tier2.db", releases_dir = "dist/dev-releases", backup_dir = "dist/dev-backups"
+#   - [auth]: require_mfa = false; [auth.dev_bypass] enabled = true; [auth.oidc] enabled = false; [auth.ad] enabled = false
+#   - [siem]: enabled = false
+
+[server]
+# Env overrides: TIER2_SERVER_LISTEN_HTTPS, TIER2_SERVER_LISTEN_UDP, TIER2_SERVER_PUBLIC_HOST,
+#                TIER2_SERVER_PUBLIC_UDP_IP, TIER2_SERVER_TLS_CERT_PATH, TIER2_SERVER_TLS_KEY_PATH,
+#                TIER2_SERVER_AGENT_CA_CERT_PATH, TIER2_SERVER_AGENT_CA_KEY_PATH,
+#                TIER2_ENROLLMENT_TOKENS (comma-separated), TIER2_SERVER_SESSION_SECRET_ENV
+listen_https = "0.0.0.0:443"
+listen_udp = "0.0.0.0:3478"
+public_host = "tier2.internal.lan"
+public_udp_ip = "10.0.50.10"
+tls_cert_path = "/etc/tier2-support/certs/console.crt"
+tls_key_path = "/etc/tier2-support/certs/console.key"
+agent_ca_cert_path = "/etc/tier2-support/certs/agent-ca.crt"
+agent_ca_key_path = "/etc/tier2-support/certs/agent-ca.key"
+# Optional single-use or bootstrap enrollment keys (Env: TIER2_ENROLLMENT_TOKENS)
+enrollment_tokens = []
+# Env var containing 32-byte hex HMAC key for session cookies (default: TIER2_SESSION_SECRET)
+session_secret_env = "TIER2_SESSION_SECRET"
+
+[storage]
+# Env overrides: TIER2_STORAGE_DB_PATH, TIER2_STORAGE_RELEASES_DIR, TIER2_STORAGE_BACKUP_DIR,
+#                TIER2_STORAGE_BACKUP_INTERVAL_HOURS, TIER2_STORAGE_BACKUP_RETENTION_DAYS,
+#                TIER2_STORAGE_BACKUP_ENCRYPTION_KEY_ENV
+db_path = "/var/lib/tier2-support/tier2.db"
+releases_dir = "/var/lib/tier2-support/releases"
+backup_dir = "/var/backups/tier2-support"
+backup_interval_hours = 6
+backup_retention_days = 14
+backup_encryption_key_env = "TIER2_BACKUP_KEY" # 32-byte hex AES-256-GCM key
+
+[auth]
+# Supported providers: ["oidc"], ["ad"], or ["oidc", "ad"]
+# Env overrides: TIER2_AUTH_PROVIDERS (comma-separated), TIER2_AUTH_SESSION_TTL_MINUTES, TIER2_AUTH_REQUIRE_MFA
+providers = ["oidc", "ad"]
+session_ttl_minutes = 480
+require_mfa = true
+
+# ------------------------------------------------------------------------------
+# Authentication Backends
+# You can enable OIDC, Active Directory (LDAPS), both, or Dev Bypass (local only).
+# ------------------------------------------------------------------------------
+
+[auth.dev_bypass]
+# NEVER enable in staging or production.
+# Env overrides: TIER2_AUTH_DEV_BYPASS_ENABLED (or TIER2_DEV_AUTH),
+#                TIER2_AUTH_DEV_BYPASS_USER (or TIER2_DEV_AUTH_USER),
+#                TIER2_AUTH_DEV_BYPASS_ROLES (or TIER2_DEV_AUTH_ROLE)
+enabled = false
+user = "dev.admin@corp.lan"
+roles = ["admin"]
+
+[auth.oidc]
+# Env overrides: TIER2_AUTH_OIDC_ENABLED, TIER2_AUTH_OIDC_ISSUER_URL, TIER2_AUTH_OIDC_CLIENT_ID,
+#                TIER2_AUTH_OIDC_CLIENT_SECRET, TIER2_AUTH_OIDC_REDIRECT_URL, TIER2_AUTH_OIDC_SCOPES,
+#                TIER2_AUTH_OIDC_GROUPS_CLAIM, TIER2_AUTH_OIDC_ROLES_CLAIM, TIER2_AUTH_OIDC_MFA_AMR_VALUES
+enabled = true
+issuer_url = "https://idp.corp.lan/realms/internal"
+client_id = "tier2-support"
+client_secret = "" # Inject via TIER2_AUTH_OIDC_CLIENT_SECRET
+redirect_url = "https://tier2.internal.lan/auth/oidc/callback"
+scopes = ["openid", "profile", "email", "groups"]
+groups_claim = "groups" # Claim containing array of group names or IDs
+roles_claim = "roles"   # Optional custom role claim (e.g., Entra App Roles)
+mfa_amr_values = ["mfa", "hwk", "otp", "swk"]
+
+[auth.ad]
+# Env overrides: TIER2_AUTH_AD_ENABLED, TIER2_AUTH_AD_URL (must be ldaps://), TIER2_AUTH_AD_CA_CERT_PATH,
+#                TIER2_AUTH_AD_BASE_DN, TIER2_AUTH_AD_BIND_DN, TIER2_AUTH_AD_BIND_PASSWORD,
+#                TIER2_AUTH_AD_USER_FILTER, TIER2_AUTH_AD_RESOLVE_NESTED_GROUPS, TIER2_AUTH_AD_REQUIRE_TOTP_STEPUP
+enabled = true
+url = "ldaps://dc01.corp.lan:636"
+ca_cert_path = "/etc/tier2-support/certs/ad-ca.crt"
+base_dn = "DC=corp,DC=lan"
+bind_dn = "CN=svc-tier2-ldap,OU=ServiceAccounts,DC=corp,DC=lan"
+bind_password = "" # Inject via TIER2_AUTH_AD_BIND_PASSWORD
+user_filter = "(&(objectCategory=person)(objectClass=user)(sAMAccountName=%s))"
+resolve_nested_groups = true # Uses OID 1.2.840.113556.1.4.1941 (LDAP_MATCHING_RULE_IN_CHAIN)
+require_totp_stepup = true   # Enforces local WebAuthn/TOTP second factor for direct AD logins (CyFun PR.AA)
+
+[rbac]
+# Precedence order: admin > technician > auditor
+# Matches against OIDC groups_claim, OIDC roles_claim, or AD memberOf DNs / CNs
+# Env overrides (comma-separated): TIER2_RBAC_ADMIN_GROUPS, TIER2_RBAC_TECHNICIAN_GROUPS, TIER2_RBAC_AUDITOR_GROUPS,
+#                                  TIER2_RBAC_ADMIN_CLAIMS, TIER2_RBAC_TECHNICIAN_CLAIMS, TIER2_RBAC_AUDITOR_CLAIMS
+admin_groups = [
+  "Tier2Support-Admins",
+  "CN=GG-Tier2Support-Admins,OU=SecurityGroups,DC=corp,DC=lan"
+]
+technician_groups = [
+  "Tier2Support-Techs",
+  "CN=GG-Tier2Support-Techs,OU=SecurityGroups,DC=corp,DC=lan"
+]
+auditor_groups = [
+  "Tier2Support-Auditors",
+  "CN=GG-Tier2Support-Auditors,OU=SecurityGroups,DC=corp,DC=lan"
+]
+# Optional fine-grained claim key-value matchers (e.g., "department=SOC" or "role=tier2_admin")
+admin_claims = ["role=tier2_admin"]
+technician_claims = ["role=tier2_tech"]
+auditor_claims = ["role=tier2_auditor"]
+
+[siem]
+# Env overrides: TIER2_SIEM_ENABLED, TIER2_SIEM_PROTOCOL, TIER2_SIEM_ENDPOINT, TIER2_SIEM_CA_CERT_PATH
+enabled = true
+protocol = "syslog-tls" # "syslog-tls" (RFC 5424) | "webhook-json"
+endpoint = "siem.corp.lan:6514"
+ca_cert_path = "/etc/tier2-support/certs/siem-ca.crt"
+
+[unattended]
+# Env overrides: TIER2_UNATTENDED_MAX_USER_WINDOW_HOURS, TIER2_UNATTENDED_APPROVAL_TIMEOUT_SECONDS,
+#                TIER2_UNATTENDED_POST_SESSION_COOLDOWN_SECONDS, TIER2_UNATTENDED_REQUIRE_TICKET_REF
+max_user_window_hours = 24            # Upper bound a client user can adjust a maintenance window to
+approval_timeout_seconds = 120        # Auto-deny popup timeout if user does not respond
+post_session_cooldown_seconds = 30    # Mandatory quiet period after any session ends before unattended approval is permitted
+require_ticket_ref = true             # Mandatory ticket_ref on both grant requests and unattended sessions
+
+[pam]
+# Privileged Access Management for elevated endpoint terminal & file operations:
+#   "system"  - Legacy NT AUTHORITY\SYSTEM execution (default when omitted)
+#   "openbao" - OpenBao LDAP Secrets Engine static roles (passwordless for technicians, auto-rotated)
+#   "manual"  - Support engineer enters their Tier2 admin password in the Web Console
+# Env overrides: TIER2_PAM_PROVIDER, TIER2_PAM_DOMAIN, TIER2_PAM_USERNAME_TEMPLATE,
+#                TIER2_PAM_USER_OVERRIDES ("user1=t2-custom,user2@azo.lan=AZO\\adm2")
+provider = "system"
+domain = "CORP"
+username_template = "t2-{{username}}"
+
+# [pam.user_overrides]
+# Optional per-user Tier2 Windows account overrides (full Console login or base username, case-insensitive).
+# Also acts as OpenBao role fallback when [pam.openbao.role_overrides] has no entry for that user.
+# "pieterjan@azo.lan" = "adm-pieterjan"
+# "dev.admin@azo.lan" = "AZO\\t2-pieterjan"
+
+[pam.openbao]
+# Env overrides: TIER2_PAM_OPENBAO_URL (must be https://), TIER2_PAM_OPENBAO_CA_CERT_PATH,
+#                TIER2_PAM_OPENBAO_NAMESPACE, TIER2_PAM_OPENBAO_MOUNT_PATH, TIER2_PAM_OPENBAO_ROLE_TEMPLATE,
+#                TIER2_PAM_OPENBAO_ROLE_OVERRIDES ("user1=bao-role-1,user2@azo.lan=bao-role-2"),
+#                TIER2_PAM_OPENBAO_AUTH_METHOD, TIER2_PAM_OPENBAO_TOKEN_ENV, TIER2_PAM_OPENBAO_TOKEN,
+#                TIER2_PAM_OPENBAO_APPROLE_MOUNT, TIER2_PAM_OPENBAO_ROLE_ID, TIER2_PAM_OPENBAO_SECRET_ID_ENV,
+#                TIER2_PAM_OPENBAO_SECRET_ID, TIER2_PAM_OPENBAO_ROTATE_ON_SESSION_END,
+#                TIER2_PAM_OPENBAO_ROTATE_COOLDOWN_SECONDS, TIER2_PAM_OPENBAO_TIMEOUT_SECONDS
+url = "https://openbao.corp.lan:8200"
+ca_cert_path = "/etc/tier2-support/certs/openbao-ca.crt"
+namespace = ""
+mount_path = "ldap"
+role_template = "t2-{{username}}"
+auth_method = "approle"                  # "approle" | "token"
+token_env = "TIER2_OPENBAO_TOKEN"
+approle_mount = "approle"
+role_id = ""
+secret_id_env = "TIER2_OPENBAO_SECRET_ID"
+rotate_on_session_end = true             # Rotate OpenBao static-role password once active session count reaches 0
+rotate_cooldown_seconds = 30
+timeout_seconds = 10
+
+# [pam.openbao.role_overrides]
+# Highest-precedence per-user OpenBao static role mapping (exact role name in /v1/<mount>/static-cred/<role>).
+# "pieterjan@azo.lan" = "tier2-pj-special"
+# "bob" = "t2-bob-admin"
+
+[pam.manual]
+# Env overrides: TIER2_PAM_MANUAL_LOCK_USERNAME, TIER2_PAM_MANUAL_CACHE_TTL_MINUTES
+lock_username = true                     # Lock target account to username_template so technicians cannot enter another user's account
+cache_ttl_minutes = 0                    # 0 = prompt every time; 1..60 = in-memory per-Console-session cache (never written to disk)
+
+[logging]
+# Env override: TIER2_LOGGING_VERBOSE
+verbose = false
+
+[branding]
+# Console & Endpoint visible text + logo defaults (can also be configured live in the Admin GUI "Branding" tab).
+# Env overrides: TIER2_BRANDING_ORGANIZATION_NAME, TIER2_BRANDING_CONSOLE_TITLE, TIER2_BRANDING_CONSOLE_SUBTITLE,
+#                TIER2_BRANDING_LANGUAGE, TIER2_BRANDING_LOGO_PATH
+#
+# Logo requirements:
+#   - Formats:     PNG, JPEG, or static WebP (transparent PNG/WebP supported; SVG and animated WebP rejected)
+#   - Limits:      max 512 KB file size, max 4096x4096 px
+#   - Recommended: ~3:1 landscape transparent PNG/WebP around 360x110 px (aspect-ratio scaled into 155x52 popups,
+#                  86x28 active banner, and Web Console 28px navbar / 48px login header)
+#   - Paths:       relative logo_path resolves from the Console process working directory
+# organization_name = "My Org"
+# console_title = "Tier2 Support"
+# console_subtitle = "Remote Helpdesk Orchestrator"
+# language = "en" # "nl" | "fr" | "en" (default: "en")
+# logo_path = "/etc/tier2-support/logo.png"
+
+# [branding.texts]
+# All non-empty fields override the localized defaults for the selected language; "{org}" expands to organization_name.
+#
+# --- Attended Consent Dialog ---
+# consent_window_title = "{org} — Remote Assistance Request"
+# badge_support = "IT SUPPORT"
+# consent_heading = "Remote Assistance Request"
+# consent_subtitle = "{org} IT Support is requesting access to view and assist with this computer."
+# label_technician = "TECHNICIAN"
+# label_ticket_ref = "TICKET REF"
+# fallback_tech = "IT Technician"
+# countdown_fmt = "Automatically declines in %ds" # Supports %d or {n}
+# btn_decline = "Decline"
+# btn_allow = "Allow Connection"
+#
+# --- Unattended Maintenance Window Dialog ---
+# unattended_window_title = "{org} — Unattended Maintenance Window"
+# badge_maintenance = "MAINTENANCE"
+# unattended_heading = "Unattended Maintenance Request"
+# unattended_subtitle = "Authorize a temporary window for IT Support while away from your desk. You may adjust the times below."
+# label_reason = "REASON"
+# fallback_reason = "Scheduled IT maintenance"
+# label_ticket_prefix = "TICKET: "
+# schedule_heading = "ALLOWED TIME WINDOW"
+# max_window_fmt = "Max window: %dh" # Supports %d or {n}
+# label_window_start = "Window Start"
+# label_window_end = "Window End"
+# btn_approve_window = "Approve Window"
+# invalid_window_title = "Invalid Maintenance Window"
+# invalid_window_fmt = "Window end must be after start and within %d hours." # Supports %d or {n}
+#
+# --- Active Session Top Banner ---
+# banner_window_title = "{org} Tier2 Support"
+# banner_attended_fmt = "IT Support  •  %s  •  %s"   # Supports 2x %s or {tech} / {ref}
+# banner_unattended_fmt = "Unattended IT Support  •  %s  •  %s" # Supports 2x %s or {tech} / {ref}
+# banner_status_approved = "Approved"
+# banner_status_connected = "Connected"
+# btn_banner_disconnect = "Disconnect"

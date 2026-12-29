@@ -1,0 +1,153 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "web: install",
+      "type": "shell",
+      "command": "npm install",
+      "options": {
+        "cwd": "${workspaceFolder}/web"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "web: build & embed",
+      "type": "shell",
+      "command": "npm run build && node -e \"const fs=require('fs'); fs.rmSync('../internal/console/web/dist',{recursive:true,force:true}); fs.cpSync('dist','../internal/console/web/dist',{recursive:true});\"",
+      "options": {
+        "cwd": "${workspaceFolder}/web"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": [
+        "$tsc"
+      ]
+    },
+    {
+      "label": "web: dev",
+      "type": "shell",
+      "command": "npm run dev",
+      "isBackground": true,
+      "options": {
+        "cwd": "${workspaceFolder}/web"
+      },
+      "problemMatcher": [
+        {
+          "pattern": [
+            {
+              "regexp": ".",
+              "file": 1,
+              "location": 2,
+              "message": 3
+            }
+          ],
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": "VITE v",
+            "endsPattern": "Local:\\s+https?://"
+          }
+        }
+      ]
+    },
+    {
+      "label": "web: dev (HTTPS)",
+      "type": "shell",
+      "command": "npm run dev",
+      "isBackground": true,
+      "options": {
+        "cwd": "${workspaceFolder}/web",
+        "env": {
+          "TIER2_DEV_BACKEND": "https://127.0.0.1:8443"
+        }
+      },
+      "problemMatcher": [
+        {
+          "pattern": [
+            {
+              "regexp": ".",
+              "file": 1,
+              "location": 2,
+              "message": 3
+            }
+          ],
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": "VITE v",
+            "endsPattern": "Local:\\s+https?://"
+          }
+        }
+      ]
+    },
+    {
+      "label": "go: vet all",
+      "type": "shell",
+      "command": "go vet ./...",
+      "problemMatcher": [
+        "$go"
+      ]
+    },
+    {
+      "label": "go: test all",
+      "type": "shell",
+      "command": "go test -v ./...",
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": [
+        "$go"
+      ]
+    },
+    {
+      "label": "go: build console",
+      "type": "shell",
+      "command": "go build -o dist/tier2-console ./cmd/tier2-console",
+      "windows": {
+        "command": "go build -o dist/tier2-console.exe ./cmd/tier2-console"
+      },
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "problemMatcher": [
+        "$go"
+      ]
+    },
+    {
+      "label": "go: build agent",
+      "type": "shell",
+      "command": "go build -o dist/tier2-agent.exe ./cmd/tier2-agent",
+      "options": {
+        "env": {
+          "GOOS": "windows",
+          "GOARCH": "amd64",
+          "CGO_ENABLED": "0"
+        }
+      },
+      "problemMatcher": [
+        "$go"
+      ]
+    },
+    {
+      "label": "tailremote: fetch",
+      "type": "shell",
+      "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-tailremote.ps1",
+      "windows": {
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-tailremote.ps1"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "pki: init-dev",
+      "type": "shell",
+      "command": "go run ./cmd/tier2-console --init-dev-pki --pki-dir dist/dev-certs",
+      "windows": {
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/init-dev-pki.ps1"
+      },
+      "problemMatcher": []
+    }
+  ]
+}

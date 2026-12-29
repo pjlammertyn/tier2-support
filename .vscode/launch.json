@@ -1,0 +1,153 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Console (tier2-console)",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/tier2-console",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env"
+    },
+    {
+      "name": "Debug Console (with embedded web/dist)",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "preLaunchTask": "web: build & embed",
+      "program": "${workspaceFolder}/cmd/tier2-console",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env"
+    },
+    {
+      "name": "Debug Console (LAN mTLS Dev)",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "preLaunchTask": "pki: init-dev",
+      "program": "${workspaceFolder}/cmd/tier2-console",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env"
+    },
+    {
+      "name": "Debug Agent (tier2-agent run)",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/tier2-agent",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "args": [
+        "run"
+      ]
+    },
+    {
+      "name": "Debug Agent UI: Consent Dialog",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/tier2-agent",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "args": [
+        "--ui-consent",
+        "--tech",
+        "Debug Tech",
+        "--ticket",
+        "INC-DEBUG-1",
+        "--timeout",
+        "45"
+      ]
+    },
+    {
+      "name": "Debug Agent UI: Unattended Window Dialog",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/tier2-agent",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "args": [
+        "--ui-unattended",
+        "--tech",
+        "Debug Tech",
+        "--ticket",
+        "INC-DEBUG-2",
+        "--reason",
+        "Local debug test",
+        "--max-hours",
+        "24",
+        "--timeout",
+        "120"
+      ]
+    },
+    {
+      "name": "Debug Agent UI: Active Banner",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/tier2-agent",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "args": [
+        "--ui-banner",
+        "--tech",
+        "Debug Tech",
+        "--ticket",
+        "INC-DEBUG-3",
+        "--mode",
+        "attended"
+      ]
+    },
+    {
+      "name": "Debug Current Go Package Tests",
+      "type": "go",
+      "request": "launch",
+      "mode": "test",
+      "program": "${fileDirname}"
+    },
+    {
+      "name": "Debug Web Frontend (Chrome)",
+      "type": "pwa-chrome",
+      "request": "launch",
+      "url": "http://localhost:5173",
+      "webRoot": "${workspaceFolder}/web",
+      "preLaunchTask": "web: dev"
+    },
+    {
+      "name": "Debug Web Frontend (Chrome - HTTPS Backend)",
+      "type": "pwa-chrome",
+      "request": "launch",
+      "url": "http://localhost:5173",
+      "webRoot": "${workspaceFolder}/web",
+      "preLaunchTask": "web: dev (HTTPS)"
+    },
+    {
+      "name": "Debug Web Frontend (Edge)",
+      "type": "pwa-msedge",
+      "request": "launch",
+      "url": "http://localhost:5173",
+      "webRoot": "${workspaceFolder}/web",
+      "preLaunchTask": "web: dev"
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Debug Full Stack (Console + Web UI)",
+      "configurations": [
+        "Debug Console (tier2-console)",
+        "Debug Web Frontend (Chrome)"
+      ],
+      "stopAll": true
+    },
+    {
+      "name": "Debug Full Stack (LAN mTLS Dev + Web UI)",
+      "configurations": [
+        "Debug Console (LAN mTLS Dev)",
+        "Debug Web Frontend (Chrome - HTTPS Backend)"
+      ],
+      "stopAll": true
+    }
+  ]
+}
