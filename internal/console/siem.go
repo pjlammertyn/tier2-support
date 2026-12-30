@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,6 +21,18 @@ import (
 	"tier2-support/internal/config"
 )
 
+// SIEMStats exposes delivery, failure, queue-drop, and anchor checkpoint telemetry for diagnostics.
+type SIEMStats struct {
+	Delivered      uint64     `json:"delivered"`
+	Failed         uint64     `json:"failed"`
+	Dropped        uint64     `json:"dropped"`
+	LastError      string     `json:"last_error,omitempty"`
+	LastErrorAt    *time.Time `json:"last_error_at,omitempty"`
+	LastSuccessAt  *time.Time `json:"last_success_at,omitempty"`
+	LastAnchorAt   *time.Time `json:"last_anchor_at,omitempty"`
+	LastAnchorHash string     `json:"last_anchor_hash,omitempty"`
+}
+
 // SIEMForwarder asynchronously ships tamper-evident audit entries to RFC 5424 Syslog-TLS or JSON webhook endpoints.
 type SIEMForwarder struct {
 	cfg       config.SIEMConfig
@@ -28,6 +41,8 @@ type SIEMForwarder struct {
 	ch        chan AuditLogEntry
 	wg        sync.WaitGroup
 	cancel    context.CancelFunc
+	mu        sync.Mutex
+	stats     SIEMStats
 }
 
 // NewSIEMForwarder constructs and starts an async SIEM forwarder. When disabled, Emit is a no-op.
@@ -72,6 +87,29 @@ func NewSIEMForwarder(cfg config.SIEMConfig) (*SIEMForwarder, error) {
 	return s, nil
 }
 
+// Stats returns a point-in-time copy of SIEM delivery telemetry.
+func (s *SIEMForwarder) Stats() SIEMStats {
+	if s == nil {
+		return SIEMStats{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.stats
+	if s.stats.LastErrorAt != nil {
+		t := *s.stats.LastErrorAt
+		out.LastErrorAt = &t
+	}
+	if s.stats.LastSuccessAt != nil {
+		t := *s.stats.LastSuccessAt
+		out.LastSuccessAt = &t
+	}
+	if s.stats.LastAnchorAt != nil {
+		t := *s.stats.LastAnchorAt
+		out.LastAnchorAt = &t
+	}
+	return out
+}
+
 // Emit queues an audit entry for non-blocking delivery to the external SIEM.
 func (s *SIEMForwarder) Emit(entry AuditLogEntry) {
 	if s == nil || !s.cfg.Enabled || s.cfg.Endpoint == "" {
@@ -80,7 +118,12 @@ func (s *SIEMForwarder) Emit(entry AuditLogEntry) {
 	select {
 	case s.ch <- entry:
 	default:
-		// Drop rather than stall critical console transactions if SIEM is unreachable.
+		// Drop rather than stall critical console transactions if SIEM is unreachable, but record and warn.
+		s.mu.Lock()
+		s.stats.Dropped++
+		dropped := s.stats.Dropped
+		s.mu.Unlock()
+		slog.Warn("SIEM audit queue full; dropping entry", "action", entry.Action, "dropped_total", dropped)
 	}
 }
 
@@ -108,7 +151,31 @@ func (s *SIEMForwarder) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case entry := <-s.ch:
-			_ = s.deliver(ctx, entry)
+			if err := s.deliver(ctx, entry); err != nil {
+				now := time.Now().UTC()
+				s.mu.Lock()
+				s.stats.Failed++
+				s.stats.LastError = err.Error()
+				s.stats.LastErrorAt = &now
+				failed := s.stats.Failed
+				s.mu.Unlock()
+				slog.Warn("SIEM audit delivery failed",
+					"protocol", s.cfg.Protocol,
+					"action", entry.Action,
+					"failed_total", failed,
+					"error", err,
+				)
+				continue
+			}
+			now := time.Now().UTC()
+			s.mu.Lock()
+			s.stats.Delivered++
+			s.stats.LastSuccessAt = &now
+			if entry.Action == "AUDIT_CHAIN_ANCHOR" {
+				s.stats.LastAnchorAt = &now
+				s.stats.LastAnchorHash = entry.EntryHash
+			}
+			s.mu.Unlock()
 		}
 	}
 }
@@ -148,6 +215,9 @@ func (s *SIEMForwarder) deliverWebhook(ctx context.Context, entry AuditLogEntry)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("SIEM webhook returned HTTP %d", resp.StatusCode)
+	}
 	return nil
 }
 
@@ -198,7 +268,7 @@ func sanitizeSyslogMsgID(raw string) string {
 
 func syslogSeverity(action string) int {
 	switch action {
-	case "INTEGRITY_VIOLATION", "EMERGENCY_KILL", "UNATTENDED_SELF_APPROVAL_BLOCKED":
+	case "INTEGRITY_VIOLATION", "EMERGENCY_KILL", "UNATTENDED_SELF_APPROVAL_BLOCKED", "DEV_AUTH_BYPASS_ENABLED":
 		return 2 // Critical
 	case "AUTH_FAIL", "UNATTENDED_GRANT_DENIED":
 		return 4 // Warning

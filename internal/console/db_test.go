@@ -45,7 +45,18 @@ func TestAuditHashChainAndTamperDetection(t *testing.T) {
 		t.Fatalf("expected valid chain with 3 rows, got %+v", res)
 	}
 
-	// Tamper with row 2 metadata directly in SQLite and verify chain breaks at row 2.
+	// Direct UPDATE and DELETE must be blocked by SQLite immutability triggers.
+	if _, err := store.db.ExecContext(ctx, "UPDATE audit_logs SET metadata_json = '{\"tampered\":true}' WHERE id = 2"); err == nil {
+		t.Fatal("expected SQLite immutability trigger to reject UPDATE on audit_logs")
+	}
+	if _, err := store.db.ExecContext(ctx, "DELETE FROM audit_logs WHERE id = 2"); err == nil {
+		t.Fatal("expected SQLite immutability trigger to reject DELETE on audit_logs")
+	}
+
+	// Drop update trigger to simulate offline DB tampering and verify chain breaks at row 2.
+	if _, err := store.db.ExecContext(ctx, "DROP TRIGGER trg_audit_logs_no_update"); err != nil {
+		t.Fatalf("dropping trigger for tamper simulation: %v", err)
+	}
 	if _, err := store.db.ExecContext(ctx, "UPDATE audit_logs SET metadata_json = '{\"tampered\":true}' WHERE id = 2"); err != nil {
 		t.Fatalf("tampering audit_logs: %v", err)
 	}
@@ -64,6 +75,9 @@ func TestAuditV2CoversRoleAndTicketAndDuplicateHardwareUUID(t *testing.T) {
 
 	if _, err := store.AppendAudit(ctx, "tech1", RoleTechnician, "SESSION_STARTED", "m-1", "INC-42", map[string]string{"ok": "1"}); err != nil {
 		t.Fatalf("AppendAudit: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, "DROP TRIGGER trg_audit_logs_no_update"); err != nil {
+		t.Fatalf("dropping trigger for tamper simulation: %v", err)
 	}
 	if _, err := store.db.ExecContext(ctx, "UPDATE audit_logs SET ticket_ref = 'INC-999' WHERE id = 1"); err != nil {
 		t.Fatalf("tampering ticket_ref: %v", err)
@@ -146,6 +160,9 @@ func TestQueryAuditLogsFilterSortAndPagination(t *testing.T) {
 		{"charlie", RoleTechnician, "FILE_UPLOAD", "INC-12", map[string]string{"filename": "diag.zip"}, "2026-12-12T14:00:00Z"},
 		{"alpha", RoleAdmin, "UNATTENDED_GRANT_APPROVED", "INC-13", map[string]string{"hostname": "PC-02"}, "2026-12-13T16:00:00Z"},
 		{"bravo", RoleTechnician, "SESSION_STARTED", "INC-14", map[string]string{"hostname": "PC-03"}, "2026-12-14T18:00:00.250Z"},
+	}
+	if _, err := store.db.ExecContext(ctx, "DROP TRIGGER trg_audit_logs_no_update"); err != nil {
+		t.Fatalf("dropping trigger for timestamp fixture: %v", err)
 	}
 	for i, s := range seed {
 		entry, err := store.AppendAudit(ctx, s.actor, s.role, s.action, "", s.ticket, s.meta)

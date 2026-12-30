@@ -22,6 +22,7 @@ import (
 var Version = "dev"
 
 func main() {
+	_ = agent.HardenProcessSearchPath()
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(2)

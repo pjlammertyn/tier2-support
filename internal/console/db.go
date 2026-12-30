@@ -392,6 +392,44 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.ensureColumn(ctx, "user_totp", "last_used_step", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn(ctx, "enrollment_tokens", "expires_at", "DATETIME"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn(ctx, "enrollment_tokens", "revoked_at", "DATETIME"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn(ctx, "enrollment_tokens", "created_by", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	// Enforce append-only immutability on audit_logs (allows only the initial '' -> hash finalization in AppendAudit).
+	auditTriggers := []string{
+		`CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_delete
+		BEFORE DELETE ON audit_logs
+		BEGIN
+			SELECT RAISE(ABORT, 'audit_logs rows are immutable and cannot be deleted');
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
+		BEFORE UPDATE ON audit_logs
+		WHEN OLD.entry_hash != ''
+			OR NEW.entry_hash = ''
+			OR NEW.id != OLD.id
+			OR NEW.timestamp != OLD.timestamp
+			OR NEW.actor_id != OLD.actor_id
+			OR NEW.actor_role != OLD.actor_role
+			OR NEW.action != OLD.action
+			OR COALESCE(NEW.machine_id, '') != COALESCE(OLD.machine_id, '')
+			OR COALESCE(NEW.ticket_ref, '') != COALESCE(OLD.ticket_ref, '')
+			OR NEW.metadata_json != OLD.metadata_json
+			OR NEW.prev_hash != OLD.prev_hash
+		BEGIN
+			SELECT RAISE(ABORT, 'audit_logs rows are immutable and cannot be updated');
+		END;`,
+	}
+	for _, trg := range auditTriggers {
+		if _, err := s.db.ExecContext(ctx, trg); err != nil {
+			return fmt.Errorf("creating audit immutability trigger: %w", err)
+		}
+	}
 	// Normalize existing TOTP usernames to lowercase and prevent duplicate case variants.
 	if err := s.normalizeTOTPUsernames(ctx); err != nil {
 		return err
@@ -601,6 +639,83 @@ func (s *Store) AppendAudit(ctx context.Context, actorID, actorRole, action, mac
 		s.siem.Emit(entry)
 	}
 	return entry, nil
+}
+
+// LatestAuditHead returns the highest row id, its entry_hash (or genesisAuditHash when empty), and total row count.
+func (s *Store) LatestAuditHead(ctx context.Context) (headID int64, headHash string, totalRows int64, err error) {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM audit_logs").Scan(&totalRows); err != nil {
+		return 0, "", 0, fmt.Errorf("counting audit_logs: %w", err)
+	}
+	if totalRows == 0 {
+		return 0, genesisAuditHash, 0, nil
+	}
+	if err := s.db.QueryRowContext(ctx, "SELECT id, entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1").Scan(&headID, &headHash); err != nil {
+		return 0, "", 0, fmt.Errorf("reading latest audit head: %w", err)
+	}
+	return headID, headHash, totalRows, nil
+}
+
+// EmitAuditAnchor ships a synthetic AUDIT_CHAIN_ANCHOR checkpoint of the current audit head to SIEM without mutating audit_logs.
+func (s *Store) EmitAuditAnchor(ctx context.Context) error {
+	if s == nil || s.siem == nil {
+		return nil
+	}
+	headID, headHash, totalRows, err := s.LatestAuditHead(ctx)
+	if err != nil {
+		return err
+	}
+	metaBytes, _ := json.Marshal(map[string]any{
+		"head_id":       headID,
+		"head_hash":     headHash,
+		"verified_rows": totalRows,
+	})
+	s.siem.Emit(AuditLogEntry{
+		ID:           headID,
+		Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
+		ActorID:      "system",
+		ActorRole:    "system",
+		Action:       "AUDIT_CHAIN_ANCHOR",
+		MetadataJSON: string(metaBytes),
+		PrevHash:     headHash,
+		EntryHash:    headHash,
+	})
+	return nil
+}
+
+// StartAuditAnchorWorker periodically emits AUDIT_CHAIN_ANCHOR checkpoints to SIEM until ctx is cancelled.
+func (s *Store) StartAuditAnchorWorker(ctx context.Context, interval time.Duration) {
+	if s == nil || s.siem == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	go func() {
+		initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = s.EmitAuditAnchor(initCtx)
+		initCancel()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				aCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				_ = s.EmitAuditAnchor(aCtx)
+				cancel()
+			}
+		}
+	}()
+}
+
+// SIEMStats returns a snapshot of SIEM forwarder delivery and anchor telemetry.
+func (s *Store) SIEMStats() SIEMStats {
+	if s == nil || s.siem == nil {
+		return SIEMStats{}
+	}
+	return s.siem.Stats()
 }
 
 // VerifyAuditChain walks every audit_logs row and verifies prev_hash continuity and SHA-256 digests.
@@ -995,20 +1110,118 @@ func (s *Store) MarkMachineOffline(ctx context.Context, id string) error {
 	return err
 }
 
-// CreateEnrollmentToken generates a 256-bit URL-safe single-use enrollment token and stores its SHA-256 hash.
+const (
+	// DefaultEnrollmentTokenTTL is the default validity window for admin-minted single-use enrollment tokens.
+	DefaultEnrollmentTokenTTL = 24 * time.Hour
+	// MinEnrollmentTokenTTL is the shortest allowed TTL for admin-minted enrollment tokens.
+	MinEnrollmentTokenTTL = 5 * time.Minute
+	// MaxEnrollmentTokenTTL is the longest allowed TTL for admin-minted enrollment tokens.
+	MaxEnrollmentTokenTTL = 30 * 24 * time.Hour
+)
+
+// EnrollmentTokenRecord exposes non-secret enrollment token metadata to admin audit/management views.
+type EnrollmentTokenRecord struct {
+	TokenHash string     `json:"token_hash"`
+	CreatedBy string     `json:"created_by"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	UsedAt    *time.Time `json:"used_at,omitempty"`
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	MachineID string     `json:"machine_id,omitempty"`
+	Status    string     `json:"status"`
+}
+
+// CreateEnrollmentToken generates a 256-bit URL-safe single-use enrollment token with the default TTL.
 func (s *Store) CreateEnrollmentToken(ctx context.Context) (token, tokenHash string, err error) {
+	token, tokenHash, _, err = s.CreateEnrollmentTokenWithOptions(ctx, "", DefaultEnrollmentTokenTTL)
+	return token, tokenHash, err
+}
+
+// CreateEnrollmentTokenWithOptions generates a 256-bit URL-safe single-use enrollment token with explicit creator and TTL.
+func (s *Store) CreateEnrollmentTokenWithOptions(ctx context.Context, createdBy string, ttl time.Duration) (token, tokenHash string, expiresAt time.Time, err error) {
+	if ttl <= 0 {
+		ttl = DefaultEnrollmentTokenTTL
+	} else if ttl < MinEnrollmentTokenTTL {
+		ttl = MinEnrollmentTokenTTL
+	} else if ttl > MaxEnrollmentTokenTTL {
+		ttl = MaxEnrollmentTokenTTL
+	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
-		return "", "", fmt.Errorf("generating enrollment token: %w", err)
+		return "", "", time.Time{}, fmt.Errorf("generating enrollment token: %w", err)
 	}
 	token = base64.RawURLEncoding.EncodeToString(raw)
 	sum := sha256.Sum256([]byte(token))
 	tokenHash = hex.EncodeToString(sum[:])
+	expiresAt = time.Now().UTC().Add(ttl)
 
-	if _, err := s.db.ExecContext(ctx, "INSERT INTO enrollment_tokens (token_hash) VALUES (?)", tokenHash); err != nil {
-		return "", "", fmt.Errorf("storing enrollment token: %w", err)
+	if _, err := s.db.ExecContext(ctx,
+		"INSERT INTO enrollment_tokens (token_hash, created_by, expires_at) VALUES (?, ?, ?)",
+		tokenHash, createdBy, expiresAt,
+	); err != nil {
+		return "", "", time.Time{}, fmt.Errorf("storing enrollment token: %w", err)
 	}
-	return token, tokenHash, nil
+	return token, tokenHash, expiresAt, nil
+}
+
+// ListEnrollmentTokens returns non-secret metadata for all enrollment tokens ordered newest first.
+func (s *Store) ListEnrollmentTokens(ctx context.Context) ([]EnrollmentTokenRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT token_hash, COALESCE(created_by, ''), created_at, expires_at, used_at, revoked_at, COALESCE(machine_id, '')
+		FROM enrollment_tokens
+		ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("listing enrollment tokens: %w", err)
+	}
+	defer rows.Close()
+
+	now := time.Now().UTC()
+	out := make([]EnrollmentTokenRecord, 0)
+	for rows.Next() {
+		var rec EnrollmentTokenRecord
+		var expiresAt, usedAt, revokedAt sql.NullTime
+		if err := rows.Scan(&rec.TokenHash, &rec.CreatedBy, &rec.CreatedAt, &expiresAt, &usedAt, &revokedAt, &rec.MachineID); err != nil {
+			return nil, fmt.Errorf("scanning enrollment token: %w", err)
+		}
+		rec.CreatedAt = rec.CreatedAt.UTC()
+		if expiresAt.Valid {
+			t := expiresAt.Time.UTC()
+			rec.ExpiresAt = &t
+		}
+		if usedAt.Valid {
+			t := usedAt.Time.UTC()
+			rec.UsedAt = &t
+		}
+		if revokedAt.Valid {
+			t := revokedAt.Time.UTC()
+			rec.RevokedAt = &t
+		}
+		switch {
+		case rec.UsedAt != nil:
+			rec.Status = "used"
+		case rec.RevokedAt != nil:
+			rec.Status = "revoked"
+		case rec.ExpiresAt != nil && !now.Before(*rec.ExpiresAt):
+			rec.Status = "expired"
+		default:
+			rec.Status = "active"
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// RevokeEnrollmentToken revokes an unused enrollment token identified by its SHA-256 hex hash.
+func (s *Store) RevokeEnrollmentToken(ctx context.Context, tokenHash string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE enrollment_tokens SET revoked_at = ? WHERE token_hash = ? AND used_at IS NULL AND revoked_at IS NULL",
+		time.Now().UTC(), strings.ToLower(strings.TrimSpace(tokenHash)),
+	)
+	if err != nil {
+		return false, fmt.Errorf("revoking enrollment token: %w", err)
+	}
+	affected, _ := res.RowsAffected()
+	return affected == 1, nil
 }
 
 // ConsumeEnrollmentToken atomically validates and marks a single-use enrollment token consumed if stored in DB.
@@ -1016,10 +1229,11 @@ func (s *Store) CreateEnrollmentToken(ctx context.Context) (token, tokenHash str
 func (s *Store) ConsumeEnrollmentToken(ctx context.Context, token, machineID string, staticTokens []string) (bool, error) {
 	sum := sha256.Sum256([]byte(token))
 	tokenHash := hex.EncodeToString(sum[:])
+	now := time.Now().UTC()
 
 	res, err := s.db.ExecContext(ctx,
-		"UPDATE enrollment_tokens SET used_at = ?, machine_id = ? WHERE token_hash = ? AND used_at IS NULL",
-		time.Now().UTC(), machineID, tokenHash,
+		"UPDATE enrollment_tokens SET used_at = ?, machine_id = ? WHERE token_hash = ? AND used_at IS NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+		now, machineID, tokenHash, now,
 	)
 	if err != nil {
 		return false, err
@@ -1027,7 +1241,7 @@ func (s *Store) ConsumeEnrollmentToken(ctx context.Context, token, machineID str
 	if affected, _ := res.RowsAffected(); affected == 1 {
 		return true, nil
 	}
-	// If the token exists in DB (already used), reject without falling back to static tokens.
+	// If the token exists in DB (already used, revoked, or expired), reject without falling back to static tokens.
 	var exists int
 	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM enrollment_tokens WHERE token_hash = ?", tokenHash).Scan(&exists); err == nil {
 		return false, nil

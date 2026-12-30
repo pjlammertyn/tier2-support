@@ -406,3 +406,11 @@ jobs:
       - name: Govulncheck (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Fuzz smoke tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          go test -mod=readonly -run='^$' -fuzz='^FuzzDecodeUDPFrame$' -fuzztime=10s ./internal/protocol
+          go test -mod=readonly -run='^$' -fuzz='^FuzzSTUNParsers$' -fuzztime=10s ./internal/protocol
+          go test -mod=readonly -run='^$' -fuzz='^FuzzRewriteSDPBodyEx$' -fuzztime=10s ./internal/console
+          go test -mod=readonly -run='^$' -fuzz='^FuzzValidateEndpointLocalPath$' -fuzztime=10s ./internal/console

@@ -137,6 +137,9 @@ func InstallService(exePath, configPath string) error {
 
 	if s, err := m.OpenService(ServiceName); err == nil {
 		_ = s.Close()
+		if err := ApplyStrictServiceACL(ServiceName); err != nil {
+			return fmt.Errorf("hardening service ACL: %w", err)
+		}
 		return nil
 	}
 
@@ -148,7 +151,6 @@ func InstallService(exePath, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("creating service: %w", err)
 	}
-	defer func() { _ = s.Close() }()
 
 	_ = s.SetRecoveryActions([]mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: 2 * time.Second},
@@ -156,6 +158,10 @@ func InstallService(exePath, configPath string) error {
 		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
 	}, 86400)
 	_ = s.SetRecoveryActionsOnNonCrashFailures(true)
+	_ = s.Close()
+	if err := ApplyStrictServiceACL(ServiceName); err != nil {
+		return fmt.Errorf("hardening service ACL: %w", err)
+	}
 	return nil
 }
 

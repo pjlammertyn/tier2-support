@@ -2,9 +2,6 @@
 workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
-      variables:
-        SAST_DISABLED: 'true'
-        SECRET_DETECTION_DISABLED: 'true'
     - if: '$CI_PIPELINE_SOURCE == "push"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "api"'
@@ -64,9 +61,9 @@ go-vuln-and-sast:
   image: $GO_IMAGE
   <<: *go_cache
   before_script:
-    - go install golang.org/x/vuln/cmd/govulncheck@latest
-    - go install github.com/securego/gosec/v2/cmd/gosec@latest
-    - go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@latest
+    - go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+    - go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
+    - go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0
   script:
     - go mod verify
     - go vet ./...
@@ -265,7 +262,7 @@ create-security-issues:
       artifacts: true
       optional: true
   variables:
-    NODE_TLS_REJECT_UNAUTHORIZED: "0"
+    NODE_EXTRA_CA_CERTS: "$CI_SERVER_TLS_CA_FILE"
   script:
     - node .gitlab/create-cve-issues.mjs
   rules:

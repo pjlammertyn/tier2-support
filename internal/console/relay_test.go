@@ -227,6 +227,7 @@ func TestViewerTokenInjection(t *testing.T) {
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/viewer/"+sessID+"/index.html?token=forged", nil)
+	req.Host = "localhost:5173"
 	req.Header.Set("Origin", "http://localhost:5173")
 	req.Header.Set("Referer", "http://localhost:5173/viewer/"+sessID+"/")
 	req.Header.Set("X-Forwarded-For", "10.0.0.99")
@@ -562,5 +563,74 @@ func TestRelayDisablesTailRemoteFileTransfer(t *testing.T) {
 	}
 	if !strings.Contains(rewritten, "#t2PamBar{") || !strings.Contains(rewritten, "of('/api/sessions/'+encodeURIComponent(sid)+'/uac/type'") {
 		t.Fatalf("expected rewriteViewerHTML to inject #t2PamBar toolbar calling /api/sessions/{id}/uac/type via original fetch:\n%s", rewritten)
+	}
+}
+
+func TestViewerOriginAndSecFetchSiteEnforcement(t *testing.T) {
+	store := openTestStore(t)
+	relay := NewRelay(store, "10.0.50.10", 3478)
+	ctx := context.Background()
+
+	m, err := store.UpsertEnrolledMachine(ctx, Machine{
+		ID:              protocol.NewUUID(),
+		HardwareUUID:    "hw-viewer-origin",
+		Hostname:        "WIN-ORIGIN",
+		LANIP:           "10.0.0.10",
+		CertFingerprint: "fp-viewer-origin",
+	})
+	if err != nil {
+		t.Fatalf("UpsertEnrolledMachine: %v", err)
+	}
+	sessID := protocol.NewUUID()
+	_, err = store.db.ExecContext(ctx, `
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, session_mode, consent_status, status, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'tech1', 'Alice', 'oidc', 'INC-9', 'attended', 'granted', 'active', 'tok-origin', 'hmac', ?, ?)`,
+		sessID, m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+	)
+	if err != nil {
+		t.Fatalf("insert session: %v", err)
+	}
+
+	relay.SetStreamOpener(pipeOpener{
+		handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, "ok")
+		}),
+	})
+
+	tech := &Identity{Subject: "tech1", Role: RoleTechnician}
+	cases := []struct {
+		name         string
+		origin       string
+		secFetchSite string
+		wantCode     int
+		wantErrCode  string
+	}{
+		{name: "evil origin on GET", origin: "https://evil.example", wantCode: http.StatusForbidden, wantErrCode: "ERR_INVALID_ORIGIN"},
+		{name: "cross-site fetch site on GET", secFetchSite: "cross-site", wantCode: http.StatusForbidden, wantErrCode: "ERR_CROSS_SITE_VIEWER"},
+		{name: "same-site fetch site on GET", secFetchSite: "same-site", wantCode: http.StatusForbidden, wantErrCode: "ERR_CROSS_SITE_VIEWER"},
+		{name: "same-origin with matching origin", origin: "https://console.local", secFetchSite: "same-origin", wantCode: http.StatusOK},
+		{name: "direct navigation none", secFetchSite: "none", wantCode: http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/viewer/"+sessID+"/", nil)
+			req.Host = "console.local"
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			rec := httptest.NewRecorder()
+			relay.ServeViewer(rec, req, tech)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("expected %d, got %d: %s", tc.wantCode, rec.Code, rec.Body.String())
+			}
+			if tc.wantErrCode != "" && !strings.Contains(rec.Body.String(), tc.wantErrCode) {
+				t.Fatalf("expected error code %s, got %s", tc.wantErrCode, rec.Body.String())
+			}
+		})
 	}
 }

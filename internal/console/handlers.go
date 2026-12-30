@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"os"
@@ -246,7 +247,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/unattended/dashboard", s.sessions.RequireAuth(allRoles(http.HandlerFunc(s.handleUnattendedDashboard))))
 
 	// Releases & Emergency Kill-Switch & Enrollment Token Minting
+	mux.Handle("GET /api/enrollment-tokens", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleListEnrollmentTokens))))
 	mux.Handle("POST /api/enrollment-tokens", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleCreateEnrollmentToken))))
+	mux.Handle("DELETE /api/enrollment-tokens/{hash}", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleRevokeEnrollmentToken))))
 	mux.Handle("GET /api/releases", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleListReleases))))
 	mux.Handle("POST /api/releases", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.releases.HandleUpload))))
 	mux.Handle("POST /api/releases/{id}/promote", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handlePromoteRelease))))
@@ -526,19 +529,81 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var hexSHA256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+type createEnrollmentTokenRequest struct {
+	TTLMinutes int `json:"ttl_minutes"`
+}
+
 func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Request) {
 	id, _ := IdentityFromContext(r.Context())
-	token, tokenHash, err := s.store.CreateEnrollmentToken(r.Context())
+	ttl := DefaultEnrollmentTokenTTL
+	if r.Body != nil {
+		var req createEnrollmentTokenRequest
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req)
+		if err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "invalid JSON payload")
+			return
+		}
+		if req.TTLMinutes != 0 {
+			minMins := int(MinEnrollmentTokenTTL / time.Minute)
+			maxMins := int(MaxEnrollmentTokenTTL / time.Minute)
+			if req.TTLMinutes < minMins || req.TTLMinutes > maxMins {
+				writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_TTL", fmt.Sprintf("ttl_minutes must be between %d and %d", minMins, maxMins))
+				return
+			}
+			ttl = time.Duration(req.TTLMinutes) * time.Minute
+		}
+	}
+
+	token, tokenHash, expiresAt, err := s.store.CreateEnrollmentTokenWithOptions(r.Context(), id.Subject, ttl)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed generating enrollment token")
 		return
 	}
+	expiresStr := expiresAt.Format(time.RFC3339)
 	_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "ENROLLMENT_TOKEN_CREATED", "", "", map[string]string{
 		"token_hash": tokenHash,
+		"expires_at": expiresStr,
 	})
 	writeJSON(w, http.StatusCreated, map[string]string{
 		"enrollment_token": token,
 		"token_hash":       tokenHash,
+		"expires_at":       expiresStr,
+	})
+}
+
+func (s *Server) handleListEnrollmentTokens(w http.ResponseWriter, r *http.Request) {
+	tokens, err := s.store.ListEnrollmentTokens(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed listing enrollment tokens")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": tokens})
+}
+
+func (s *Server) handleRevokeEnrollmentToken(w http.ResponseWriter, r *http.Request) {
+	id, _ := IdentityFromContext(r.Context())
+	tokenHash := strings.ToLower(strings.TrimSpace(r.PathValue("hash")))
+	if !hexSHA256Re.MatchString(tokenHash) {
+		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_TOKEN_HASH", "token hash must be 64 lowercase hex characters")
+		return
+	}
+	revoked, err := s.store.RevokeEnrollmentToken(r.Context(), tokenHash)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed revoking enrollment token")
+		return
+	}
+	if !revoked {
+		writeJSONError(w, http.StatusNotFound, "ERR_TOKEN_NOT_FOUND", "active enrollment token not found")
+		return
+	}
+	_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "ENROLLMENT_TOKEN_REVOKED", "", "", map[string]string{
+		"token_hash": tokenHash,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revoked":    true,
+		"token_hash": tokenHash,
 	})
 }
 

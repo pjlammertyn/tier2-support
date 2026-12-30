@@ -365,6 +365,138 @@ func TestAdminMintAndSingleUseEnrollmentToken(t *testing.T) {
 	}
 }
 
+func TestEnrollmentTokenTTLListAndRevoke(t *testing.T) {
+	srv, store, _ := newTestServer(t)
+	handler := srv.Handler()
+
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(3),
+		Subject:               pkix.Name{CommonName: "Tier2 Test Agent CA 2"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate CA: %v", err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	srv.SetAgentCA(caCert, caKey)
+
+	adminCookie := issueCookieForTest(t, srv, "adm1", RoleAdmin)
+	techCookie := issueCookieForTest(t, srv, "tech1", RoleTechnician)
+	auditorCookie := issueCookieForTest(t, srv, "aud1", RoleAuditor)
+
+	// Invalid TTL rejected with 400.
+	badMint := httptest.NewRequest(http.MethodPost, "/api/enrollment-tokens", bytes.NewReader([]byte(`{"ttl_minutes":1}`)))
+	badMint.AddCookie(adminCookie)
+	badMintRec := httptest.NewRecorder()
+	handler.ServeHTTP(badMintRec, badMint)
+	if badMintRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for short ttl_minutes, got %d: %s", badMintRec.Code, badMintRec.Body.String())
+	}
+
+	// Mint token with explicit TTL.
+	mintReq := httptest.NewRequest(http.MethodPost, "/api/enrollment-tokens", bytes.NewReader([]byte(`{"ttl_minutes":60}`)))
+	mintReq.AddCookie(adminCookie)
+	mintRec := httptest.NewRecorder()
+	handler.ServeHTTP(mintRec, mintReq)
+	if mintRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created, got %d: %s", mintRec.Code, mintRec.Body.String())
+	}
+	var mintResp map[string]string
+	_ = json.Unmarshal(mintRec.Body.Bytes(), &mintResp)
+	tok := mintResp["enrollment_token"]
+	tokHash := mintResp["token_hash"]
+	if tok == "" || tokHash == "" || mintResp["expires_at"] == "" {
+		t.Fatalf("unexpected mint response: %+v", mintResp)
+	}
+
+	// Technician and auditor cannot list or revoke tokens.
+	for _, c := range []*http.Cookie{techCookie, auditorCookie} {
+		lr := httptest.NewRequest(http.MethodGet, "/api/enrollment-tokens", nil)
+		lr.AddCookie(c)
+		lrec := httptest.NewRecorder()
+		handler.ServeHTTP(lrec, lr)
+		if lrec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 listing tokens for role cookie %s, got %d", c.Value, lrec.Code)
+		}
+		dr := httptest.NewRequest(http.MethodDelete, "/api/enrollment-tokens/"+tokHash, nil)
+		dr.AddCookie(c)
+		drec := httptest.NewRecorder()
+		handler.ServeHTTP(drec, dr)
+		if drec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 revoking token for role cookie %s, got %d", c.Value, drec.Code)
+		}
+	}
+
+	// Admin lists tokens -> metadata only (no plaintext token).
+	listReq := httptest.NewRequest(http.MethodGet, "/api/enrollment-tokens", nil)
+	listReq.AddCookie(adminCookie)
+	listRec := httptest.NewRecorder()
+	handler.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing tokens, got %d: %s", listRec.Code, listRec.Body.String())
+	}
+	if strings.Contains(listRec.Body.String(), tok) {
+		t.Fatal("listing enrollment tokens must never leak plaintext token")
+	}
+	var listResp struct {
+		Tokens []EnrollmentTokenRecord `json:"tokens"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode listResp: %v", err)
+	}
+	if len(listResp.Tokens) != 1 || listResp.Tokens[0].TokenHash != tokHash || listResp.Tokens[0].Status != "active" {
+		t.Fatalf("unexpected token list: %+v", listResp.Tokens)
+	}
+
+	// Revoke token -> subsequent enroll rejected with 403.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/enrollment-tokens/"+tokHash, nil)
+	delReq.AddCookie(adminCookie)
+	delRec := httptest.NewRecorder()
+	handler.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 revoking token, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	agKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csrDER, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "REVOKED-PC"}}, agKey)
+	enrollBody, _ := json.Marshal(enrollRequest{
+		HardwareUUID: "uuid-revoked",
+		Hostname:     "REVOKED-PC",
+		CSRPEM:       string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})),
+	})
+	enrReq := httptest.NewRequest(http.MethodPost, "/api/enroll", bytes.NewReader(enrollBody))
+	enrReq.Header.Set("X-Enrollment-Key", tok)
+	enrRec := httptest.NewRecorder()
+	handler.ServeHTTP(enrRec, enrReq)
+	if enrRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 enrolling with revoked token, got %d: %s", enrRec.Code, enrRec.Body.String())
+	}
+
+	// Expired token -> rejected with 403.
+	expTok, expHash, _, err := store.CreateEnrollmentTokenWithOptions(context.Background(), "adm1", 10*time.Minute)
+	if err != nil {
+		t.Fatalf("CreateEnrollmentTokenWithOptions: %v", err)
+	}
+	if _, err := store.db.ExecContext(context.Background(), "UPDATE enrollment_tokens SET expires_at = ? WHERE token_hash = ?", time.Now().UTC().Add(-time.Minute), expHash); err != nil {
+		t.Fatalf("expiring token: %v", err)
+	}
+	expReq := httptest.NewRequest(http.MethodPost, "/api/enroll", bytes.NewReader(enrollBody))
+	expReq.Header.Set("X-Enrollment-Key", expTok)
+	expRec := httptest.NewRecorder()
+	handler.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 enrolling with expired token, got %d: %s", expRec.Code, expRec.Body.String())
+	}
+	if got := store.CountUnusedEnrollmentTokens(context.Background()); got != 0 {
+		t.Fatalf("expected 0 active unused enrollment tokens, got %d", got)
+	}
+}
+
 func TestStartSessionRequiresTicketOrReason(t *testing.T) {
 	srv, store, hub := newTestServer(t)
 	handler := srv.Handler()

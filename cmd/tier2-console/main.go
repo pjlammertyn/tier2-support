@@ -7,7 +7,6 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -25,11 +24,7 @@ func main() {
 	pkiDir := flag.String("pki-dir", "dist/dev-certs", "Output directory for --init-dev-pki")
 	pkiSAN := flag.String("pki-san", "", "Comma-separated extra DNS names or IPs for --init-dev-pki")
 	pkiForce := flag.Bool("pki-force", false, "Overwrite existing certificates when running --init-dev-pki")
-	devAuth := flag.Bool("dev-auth", false, "DEVELOPMENT ONLY: skip login by authenticating requests as a synthetic dev user")
-	devAuthUser := flag.String("dev-auth-user", "dev.admin@local", "Subject/username used with --dev-auth")
-	devAuthRole := flag.String("dev-auth-role", console.RoleAdmin, "RBAC role used with --dev-auth (admin, technician, auditor)")
-	allowRemoteDevAuth := flag.Bool("allow-remote-dev-auth", false, "DEVELOPMENT ONLY: allow --dev-auth on non-loopback listen_https")
-	insecureHTTP := flag.Bool("insecure-http", false, "DEVELOPMENT ONLY: allow plaintext HTTP when TLS cert/key files are missing")
+	devFlags := registerDevAuthFlags()
 	verbose := flag.Bool("verbose", false, "Enable verbose debug logging (overrides [logging].verbose)")
 	flag.Parse()
 
@@ -108,6 +103,7 @@ func main() {
 	defer stop()
 
 	store.StartBackupWorker(ctx, cfg.Storage.BackupDir, cfg.Storage.BackupEncryptionKeyEnv, cfg.Storage.BackupIntervalHours, cfg.Storage.BackupRetentionDays)
+	store.StartAuditAnchorWorker(ctx, 15*time.Minute)
 
 	relay := console.NewRelay(store, cfg.Server.PublicUDPIP, 3478)
 	hub := console.NewHub(store, relay)
@@ -127,7 +123,7 @@ func main() {
 		logger.Error("failed initializing session manager", "error", err)
 		os.Exit(1)
 	}
-	if err := configureDevAuth(sessions, hub, logger, cfg.Server.ListenHTTPS, *allowRemoteDevAuth, cfg.Auth.DevBypass, explicitFlags, *devAuth, *devAuthUser, *devAuthRole); err != nil {
+	if err := configureDevAuth(ctx, store, sessions, hub, logger, cfg.Server.ListenHTTPS, cfg.Auth.DevBypass, explicitFlags, devFlags); err != nil {
 		logger.Error("failed configuring [auth.dev_bypass] / --dev-auth", "error", err)
 		os.Exit(1)
 	}
@@ -157,7 +153,7 @@ func main() {
 	}
 	logger.Info("UDP 3478 relay listening", "addr", udpAddr.String())
 
-	tlsCfg, err := buildServerTLSConfig(cfg, *insecureHTTP)
+	tlsCfg, err := buildServerTLSConfig(cfg, devFlags.insecureHTTP())
 	if err != nil {
 		logger.Error("failed configuring TLS", "error", err)
 		os.Exit(1)
@@ -196,13 +192,13 @@ func main() {
 func buildServerTLSConfig(cfg *config.ConsoleConfig, allowInsecureHTTP bool) (*tls.Config, error) {
 	if cfg.Server.TLSCertPath == "" || cfg.Server.TLSKeyPath == "" {
 		if !allowInsecureHTTP {
-			return nil, errors.New("TLS cert/key paths are empty; pass --insecure-http only for local development")
+			return nil, errors.New("TLS cert/key paths are empty; rebuild with -tags devauth and pass --insecure-http only for local development")
 		}
 		return nil, nil
 	}
 	if _, err := os.Stat(cfg.Server.TLSCertPath); os.IsNotExist(err) {
 		if !allowInsecureHTTP {
-			return nil, errors.New("configured TLS certificate file does not exist; pass --insecure-http only for local development")
+			return nil, errors.New("configured TLS certificate file does not exist; rebuild with -tags devauth and pass --insecure-http only for local development")
 		}
 		return nil, nil
 	}
@@ -228,70 +224,4 @@ func buildServerTLSConfig(cfg *config.ConsoleConfig, allowInsecureHTTP bool) (*t
 		tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
 	}
 	return tlsCfg, nil
-}
-
-func isLoopbackListenAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
-	if err != nil {
-		host = strings.TrimSpace(addr)
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func configureDevAuth(
-	sessions *console.SessionManager,
-	hub *console.Hub,
-	logger *slog.Logger,
-	listenAddr string,
-	allowRemote bool,
-	devCfg config.DevBypassConfig,
-	explicitFlags map[string]bool,
-	flagEnabled bool,
-	flagUser, flagRole string,
-) error {
-	if explicitFlags["dev-auth"] {
-		devCfg.Enabled = flagEnabled
-	}
-	if explicitFlags["dev-auth-user"] {
-		devCfg.User = flagUser
-	}
-	if explicitFlags["dev-auth-role"] {
-		devCfg.Roles = []string{flagRole}
-	}
-	if !devCfg.Enabled {
-		return nil
-	}
-	if !allowRemote && !isLoopbackListenAddr(listenAddr) {
-		return errors.New("refusing to enable dev_bypass on non-loopback listen_https; bind to 127.0.0.1 or pass --allow-remote-dev-auth")
-	}
-	role, err := devCfg.PrimaryRole()
-	if err != nil {
-		return err
-	}
-	user := strings.TrimSpace(devCfg.User)
-	if user == "" {
-		user = "dev.admin@local"
-	}
-	devName := "Dev " + strings.ToUpper(role[:1]) + role[1:]
-	if err := sessions.SetDevIdentity(&console.Identity{
-		Subject:  user,
-		Name:     devName,
-		Role:     role,
-		Provider: "dev",
-	}); err != nil {
-		return err
-	}
-	if hub != nil {
-		hub.SetUIOriginPatterns([]string{"localhost:*", "127.0.0.1:*"})
-	}
-	logger.Warn("DEVELOPMENT AUTH BYPASS ENABLED ([auth.dev_bypass] / --dev-auth); DO NOT USE IN PRODUCTION",
-		"user", user,
-		"role", role,
-		"roles", devCfg.Roles,
-	)
-	return nil
 }

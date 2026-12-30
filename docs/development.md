@@ -90,7 +90,7 @@ Every VS Code Console, Agent, Agent UI, and Vite Dev Server profile reads config
 2. **Create `configs/console.toml`:** Copy [console.example.toml](file:///c:/git/tier2-support/configs/console.example.toml) to `configs/console.toml` (gitignored) and set local dev values:
    - `[server]`: `listen_https = "0.0.0.0:8443"` (or `"127.0.0.1:8443"`), `listen_udp = "0.0.0.0:3478"` (or `"127.0.0.1:13478"`), `public_host`, `public_udp_ip`, `dist/dev-certs/...` paths (or `""` for HTTP loopback fallback), and `enrollment_tokens = ["dev-enroll-token"]`.
    - `[storage]`: `db_path = "dist/dev-tier2.db"`, `releases_dir = "dist/dev-releases"`, `backup_dir = "dist/dev-backups"`.
-   - `[auth]`: `require_mfa = false`, `[auth.dev_bypass] enabled = true` (local dev only — **never enable in staging or production**), and set `[auth.oidc]`, `[auth.ad]`, and `[siem]` `enabled = false` unless testing them locally.
+   - `[auth]`: `require_mfa = false`, `[auth.dev_bypass] enabled = true` (local dev only — compiled out of default/production builds; requires building/running with `-tags devauth` and emits a critical `DEV_AUTH_BYPASS_ENABLED` audit event), and set `[auth.oidc]`, `[auth.ad]`, and `[siem]` `enabled = false` unless testing them locally. `--dev-auth`, `--allow-remote-dev-auth`, and `--insecure-http` are likewise gated behind `//go:build devauth`.
    - `[branding]`: optional local `organization_name`, `language`, `logo_path`, and `[branding.texts]`.
 3. **Create `configs/agent.toml`:** Copy [agent.example.toml](file:///c:/git/tier2-support/configs/agent.example.toml) to `configs/agent.toml` (gitignored), point `[console]` / `[identity].ca_cert_path` / `[tailremote]` to your local dev Console and `tailremote.exe`, and set `[ui]` branding (`language`, `organization_name`, `logo_path`, `[ui.texts]`).
 
@@ -103,9 +103,9 @@ Explicit CLI `--config` flags and process environment variables always take prec
 - **Go & helpers:** `go: build all` (default build), `go: build console`, `go: build agent`, `go: test all` (default test), `go: test race`, `go: vet`, `go: vet windows`, `go: check-deps`, `go: security` (`govulncheck` + `gosec`), `tailremote: fetch`, `pki: init-dev`.
 
 ### Debug Configurations (`F5`)
-- **Console: Serve (Dev):** Runs `dev: prepare console`, loads `${workspaceFolder}/.env` (`TIER2_CONSOLE_CONFIG`), and starts `cmd/tier2-console` using `configs/console.toml`.
-- **Console: Serve (Embedded Web):** Runs `dev: prepare console (embedded)` (`dev: prepare data dir` + `web: build & embed` + `varlock: resolve .env`), then launches `tier2-console` serving the embedded SPA directly.
-- **Console: Serve (LAN mTLS Dev):** Runs `dev: prepare console (mTLS)` (`dev: prepare data dir` + `pki: init-dev` + `varlock: resolve .env`), then launches `tier2-console` with `configs/console.toml`.
+- **Console: Serve (Dev):** Runs `dev: prepare console`, loads `${workspaceFolder}/.env` (`TIER2_CONSOLE_CONFIG`), and starts `cmd/tier2-console` with `-tags=devauth` using `configs/console.toml`.
+- **Console: Serve (Embedded Web):** Runs `dev: prepare console (embedded)` (`dev: prepare data dir` + `web: build & embed` + `varlock: resolve .env`), then launches `tier2-console` with `-tags=devauth` serving the embedded SPA directly.
+- **Console: Serve (LAN mTLS Dev):** Runs `dev: prepare console (mTLS)` (`dev: prepare data dir` + `pki: init-dev` + `varlock: resolve .env`), then launches `tier2-console` with `-tags=devauth` using `configs/console.toml`.
 - **Agent: Run (tier2-agent):** Runs `varlock: resolve .env`, loads `.env` (`TIER2_AGENT_CONFIG`), and launches `cmd/tier2-agent run`.
 - **Agent UI: Consent Dialog / Unattended Window Dialog / Active Banner:** Invokes `--ui-consent`, `--ui-unattended`, or `--ui-banner` directly to step through the native Win32 dialogs without needing Session 0 SCM. Each runs `varlock: resolve .env` and loads `${workspaceFolder}/.env` (`TIER2_AGENT_CONFIG`) so `[ui]` branding (`language`, `organization_name`, `logo_path`, `[ui.texts]`) is read from that `agent.toml`.
 - **Go: Debug Current Package Tests:** Debugs tests in the currently open file's package (`mode: "test"`), without loading `.env` so tests stay isolated.

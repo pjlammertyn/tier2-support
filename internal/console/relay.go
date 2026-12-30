@@ -729,8 +729,13 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 	}
 
 	isUpgrade := r.Header.Get("Upgrade") != ""
-	if origin := r.Header.Get("Origin"); origin != "" && (isUpgrade || (r.Method != http.MethodGet && r.Method != http.MethodHead)) {
-		if ou, parseErr := url.Parse(origin); parseErr != nil || !strings.EqualFold(ou.Host, r.Host) {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		writeJSONError(w, http.StatusForbidden, "ERR_CROSS_SITE_VIEWER", "cross-site viewer request rejected")
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		ou, parseErr := url.Parse(origin)
+		if parseErr != nil || (ou.Scheme != "http" && ou.Scheme != "https") || !strings.EqualFold(ou.Host, r.Host) {
 			writeJSONError(w, http.StatusForbidden, "ERR_INVALID_ORIGIN", "cross-origin viewer request rejected")
 			return
 		}

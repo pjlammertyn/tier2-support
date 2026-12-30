@@ -55,6 +55,9 @@ func (*defaultPlatformOps) ApplyUpdate(context.Context, *http.Client, *config.Ag
 // RegisterIntegrityGate is a no-op on non-Windows hosts.
 func RegisterIntegrityGate(_, _, _ string) {}
 
+// HardenProcessSearchPath is a no-op on non-Windows hosts.
+func HardenProcessSearchPath() error { return nil }
+
 // RunInActiveUserSession returns an error on non-Windows hosts.
 func RunInActiveUserSession(string, []string) (string, string, error) {
 	return "", "", errWindowsOnly

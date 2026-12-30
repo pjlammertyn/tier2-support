@@ -434,8 +434,28 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, _ *http.Request) {
 	} else {
 		checks = append(checks, DiagnosticCheck{Name: "Encrypted Backups", Status: "warn", Detail: "No backup snapshot observed yet in backup_dir"})
 	}
+	var siemStats SIEMStats
+	if s.store != nil {
+		siemStats = s.store.SIEMStats()
+	}
 	if s.cfg.SIEM.Enabled {
-		checks = append(checks, DiagnosticCheck{Name: "SIEM Forwarding", Status: "ok", Detail: fmt.Sprintf("Forwarding audit events via %s to %s", s.cfg.SIEM.Protocol, s.cfg.SIEM.Endpoint)})
+		siemStatus := "ok"
+		siemDetail := fmt.Sprintf("Forwarding audit events via %s to %s (delivered=%d, failed=%d, dropped=%d)",
+			s.cfg.SIEM.Protocol, s.cfg.SIEM.Endpoint, siemStats.Delivered, siemStats.Failed, siemStats.Dropped)
+		recentFailure := siemStats.Failed > 0 && siemStats.LastErrorAt != nil &&
+			(siemStats.LastSuccessAt == nil || siemStats.LastErrorAt.After(*siemStats.LastSuccessAt))
+		if recentFailure || siemStats.Dropped > 0 {
+			siemStatus = "error"
+			if siemStats.LastError != "" {
+				siemDetail += "; last_error=" + siemStats.LastError
+			}
+		} else if siemStats.Failed > 0 {
+			siemStatus = "warn"
+			if siemStats.LastError != "" {
+				siemDetail += "; last_error=" + siemStats.LastError
+			}
+		}
+		checks = append(checks, DiagnosticCheck{Name: "SIEM Forwarding", Status: siemStatus, Detail: siemDetail})
 	} else {
 		checks = append(checks, DiagnosticCheck{Name: "SIEM Forwarding", Status: "warn", Detail: "SIEM forwarding disabled in console.toml"})
 	}
@@ -477,6 +497,12 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, _ *http.Request) {
 		SIEMEnabled:         s.cfg.SIEM.Enabled,
 		SIEMProtocol:        s.cfg.SIEM.Protocol,
 		SIEMTarget:          siemTarget,
+		SIEMDelivered:       siemStats.Delivered,
+		SIEMFailed:          siemStats.Failed,
+		SIEMDropped:         siemStats.Dropped,
+		SIEMLastError:       siemStats.LastError,
+		SIEMLastErrorAt:     siemStats.LastErrorAt,
+		SIEMLastAnchorAt:    siemStats.LastAnchorAt,
 		OIDCConfigured:      oidcReady,
 		ADConfigured:        adReady,
 		DevBypassEnabled:    devBypass,

@@ -135,6 +135,12 @@ type DiagnosticsReport struct {
 	SIEMEnabled         bool              `json:"siem_enabled"`
 	SIEMProtocol        string            `json:"siem_protocol,omitempty"`
 	SIEMTarget          string            `json:"siem_target,omitempty"`
+	SIEMDelivered       uint64            `json:"siem_delivered,omitempty"`
+	SIEMFailed          uint64            `json:"siem_failed,omitempty"`
+	SIEMDropped         uint64            `json:"siem_dropped,omitempty"`
+	SIEMLastError       string            `json:"siem_last_error,omitempty"`
+	SIEMLastErrorAt     *time.Time        `json:"siem_last_error_at,omitempty"`
+	SIEMLastAnchorAt    *time.Time        `json:"siem_last_anchor_at,omitempty"`
 	OIDCConfigured      bool              `json:"oidc_configured"`
 	ADConfigured        bool              `json:"ad_configured"`
 	DevBypassEnabled    bool              `json:"dev_bypass_enabled"`
@@ -691,10 +697,13 @@ func (s *Store) ResetUserTOTP(ctx context.Context, username string) ([]string, e
 	return revokedSessionIDs, nil
 }
 
-// CountUnusedEnrollmentTokens returns how many single-use enrollment tokens remain unconsumed.
+// CountUnusedEnrollmentTokens returns how many active single-use enrollment tokens remain unconsumed.
 func (s *Store) CountUnusedEnrollmentTokens(ctx context.Context) int {
 	var n int
-	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM enrollment_tokens WHERE used_at IS NULL").Scan(&n)
+	_ = s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM enrollment_tokens WHERE used_at IS NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+		time.Now().UTC(),
+	).Scan(&n)
 	return n
 }
 
