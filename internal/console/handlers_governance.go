@@ -41,8 +41,26 @@ func (s *Server) handleUpdateMachineMetadata(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "comments must not exceed 2000 characters")
 		return
 	}
+	existing, err := s.store.GetMachine(r.Context(), machineID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSONError(w, http.StatusNotFound, "ERR_NOT_FOUND", "machine not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed reading machine")
+		return
+	}
+	// Group reassignment changes the effective CyFun policy; restrict it strictly to administrators.
+	reqGroup := strings.TrimSpace(req.GroupName)
+	if id.Role != RoleAdmin && !strings.EqualFold(reqGroup, strings.TrimSpace(existing.GroupName)) {
+		writeJSONError(w, http.StatusForbidden, "ERR_FORBIDDEN", "only administrators may change a device's policy group")
+		return
+	}
+	if id.Role != RoleAdmin {
+		reqGroup = existing.GroupName
+	}
 
-	m, err := s.store.UpdateMachineMetadata(r.Context(), machineID, req.GroupName, req.Tags, strings.TrimSpace(req.Comments))
+	m, err := s.store.UpdateMachineMetadata(r.Context(), machineID, reqGroup, req.Tags, strings.TrimSpace(req.Comments))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "ERR_NOT_FOUND", "machine not found")
@@ -101,6 +119,12 @@ func (s *Server) handleRevokeMachine(w http.ResponseWriter, r *http.Request) {
 	if s.terminals != nil {
 		s.terminals.CloseForMachine(machineID, "device_revoked")
 	}
+	if s.uacLeases != nil {
+		s.uacLeases.Release(machineID)
+	}
+	if s.unattended != nil {
+		s.unattended.ClearUnlockCredentialsForMachine(machineID)
+	}
 	if s.hub != nil {
 		_ = s.hub.SendCommand(machineID, protocol.MsgEmergencyKill, "", protocol.EmergencyKillCommand{Reason: "device_revoked"})
 		s.hub.DisconnectAgent(machineID)
@@ -138,6 +162,15 @@ func (s *Server) handleDeleteMachine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.terminals != nil {
+		s.terminals.CloseForMachine(machineID, "device_deleted")
+	}
+	if s.uacLeases != nil {
+		s.uacLeases.Release(machineID)
+	}
+	if s.unattended != nil {
+		s.unattended.ClearUnlockCredentialsForMachine(machineID)
+	}
 	if s.hub != nil {
 		_ = s.hub.SendCommand(machineID, protocol.MsgEmergencyKill, "", protocol.EmergencyKillCommand{Reason: "device_deleted"})
 		s.hub.DisconnectAgent(machineID)
@@ -218,6 +251,7 @@ func (s *Server) handleUpsertPolicy(w http.ResponseWriter, r *http.Request) {
 		"max_session_minutes":              saved.MaxSessionMinutes,
 		"allow_unattended_system_fallback": saved.AllowUnattendedSystemFallback,
 		"allow_remote_uac_control":         saved.AllowRemoteUACControl,
+		"allow_unattended_user_unlock":     saved.AllowUnattendedUserUnlock,
 		"require_ticket_regex":             saved.RequireTicketRegex,
 		"require_enrollment_approval":      saved.RequireEnrollmentApproval,
 		"allow_terminal":                   saved.AllowTerminal,
@@ -285,9 +319,7 @@ func (s *Server) handleRevokeUserSession(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed revoking session")
 		return
 	}
-	if s.pam != nil {
-		s.pam.ClearSessionCache(sessID)
-	}
+	s.disconnectOperatorSession(sessID, "session_revoked")
 	_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "USER_SESSION_REVOKED", "", "", map[string]string{
 		"user_session_id": sessID,
 	})
@@ -297,7 +329,8 @@ func (s *Server) handleRevokeUserSession(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 	id, _ := IdentityFromContext(r.Context())
 	username := r.PathValue("username")
-	if err := s.store.ResetUserTOTP(r.Context(), username); err != nil {
+	revokedSessIDs, err := s.store.ResetUserTOTP(r.Context(), username)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "ERR_NOT_FOUND", "TOTP enrollment not found")
 			return
@@ -305,10 +338,32 @@ func (s *Server) handleResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed resetting TOTP")
 		return
 	}
-	_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "USER_TOTP_RESET", "", "", map[string]string{
-		"target_username": username,
+	for _, sid := range revokedSessIDs {
+		s.disconnectOperatorSession(sid, "totp_reset")
+	}
+	_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "USER_TOTP_RESET", "", "", map[string]any{
+		"target_username":  username,
+		"revoked_sessions": len(revokedSessIDs),
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"reset": true})
+}
+
+func (s *Server) disconnectOperatorSession(sessID, reason string) {
+	if sessID == "" {
+		return
+	}
+	if s.pam != nil {
+		s.pam.ClearSessionCache(sessID)
+	}
+	if s.terminals != nil {
+		s.terminals.CloseForSession(sessID, reason)
+	}
+	if s.hub != nil {
+		s.hub.DisconnectUISession(sessID)
+	}
+	if s.relay != nil {
+		s.relay.CloseViewerForSession(sessID)
+	}
 }
 
 func (s *Server) handleDiagnostics(w http.ResponseWriter, _ *http.Request) {
@@ -434,16 +489,21 @@ func (s *Server) handleDeploymentInfo(w http.ResponseWriter, r *http.Request) {
 	if r.TLS == nil && strings.TrimSpace(s.cfg.Server.TLSCertPath) == "" {
 		scheme = "http"
 	}
-	host := r.Host
+	// Prefer configured public_host over untrusted Host header to prevent command-snippet spoofing.
+	host := strings.TrimSpace(s.cfg.Server.PublicHost)
 	if host == "" {
-		host = "console.example.local:8443"
+		host = "console.example.local"
 	}
-	udpHost := s.cfg.Server.PublicUDPIP
+	udpHost := strings.TrimSpace(s.cfg.Server.PublicUDPIP)
 	if udpHost == "" {
 		udpHost = strings.Split(host, ":")[0]
 	}
 
-	pol := s.store.GetGlobalPolicy(r.Context())
+	pol, err := s.store.GetGlobalPolicy(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "ERR_DB", "failed loading global policy")
+		return
+	}
 	info := DeploymentInfo{
 		ConsoleBaseURL:           fmt.Sprintf("%s://%s", scheme, host),
 		ConsoleUDPRelay:          fmt.Sprintf("%s:3478", udpHost),

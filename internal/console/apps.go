@@ -266,7 +266,11 @@ func (s *Server) checkElevatedAppTarget(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, http.StatusForbidden, "ERR_DEVICE_NOT_APPROVED", "device is not approved for elevated app execution")
 		return Machine{}, Policy{}, false
 	}
-	pol := s.store.GetEffectivePolicy(r.Context(), m.GroupName)
+	pol, err := s.store.GetEffectivePolicy(r.Context(), m.GroupName)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed loading effective policy")
+		return Machine{}, Policy{}, false
+	}
 	if !s.hub.IsConnected(machineID) {
 		writeJSONError(w, http.StatusConflict, "ERR_AGENT_OFFLINE", "endpoint agent is offline")
 		return Machine{}, Policy{}, false
@@ -281,17 +285,20 @@ type activeSessionJustification struct {
 	ViewerConnected bool
 }
 
-func (s *Server) activeSupportSessionForMachine(ctx context.Context, machineID string) (activeSessionJustification, bool, error) {
+func (s *Server) activeSupportSessionForMachine(ctx context.Context, machineID, technicianID string) (activeSessionJustification, bool, error) {
 	var out activeSessionJustification
 	var viewerConnInt int
-	err := s.store.db.QueryRowContext(ctx, `
+	query := `
 		SELECT id, COALESCE(ticket_ref, ''), COALESCE(reason, ''), COALESCE(viewer_connected, 0)
 		FROM sessions
-		WHERE machine_id = ? AND status = 'active' AND expires_at > ?
-		ORDER BY started_at DESC
-		LIMIT 1`,
-		machineID, time.Now().UTC(),
-	).Scan(&out.SessionID, &out.TicketRef, &out.Reason, &viewerConnInt)
+		WHERE machine_id = ? AND status = 'active' AND expires_at > ?`
+	args := []any{machineID, time.Now().UTC()}
+	if strings.TrimSpace(technicianID) != "" {
+		query += " AND technician_id = ?"
+		args = append(args, technicianID)
+	}
+	query += " ORDER BY started_at DESC LIMIT 1"
+	err := s.store.db.QueryRowContext(ctx, query, args...).Scan(&out.SessionID, &out.TicketRef, &out.Reason, &viewerConnInt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return activeSessionJustification{}, false, nil
 	}
@@ -303,12 +310,16 @@ func (s *Server) activeSupportSessionForMachine(ctx context.Context, machineID s
 }
 
 func (s *Server) hasActiveSupportSession(ctx context.Context, machineID string) (bool, error) {
-	_, ok, err := s.activeSupportSessionForMachine(ctx, machineID)
+	_, ok, err := s.activeSupportSessionForMachine(ctx, machineID, "")
 	return ok, err
 }
 
 func (s *Server) hasConnectedSupportSession(ctx context.Context, machineID string) (bool, error) {
-	sess, ok, err := s.activeSupportSessionForMachine(ctx, machineID)
+	return s.hasConnectedSupportSessionForOperator(ctx, machineID, "")
+}
+
+func (s *Server) hasConnectedSupportSessionForOperator(ctx context.Context, machineID, technicianID string) (bool, error) {
+	sess, ok, err := s.activeSupportSessionForMachine(ctx, machineID, technicianID)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -324,7 +335,7 @@ func (s *Server) resolveOperationJustification(
 	ticketRef := strings.TrimSpace(rawTicketRef)
 	reason := strings.TrimSpace(rawReason)
 
-	activeSess, hasActive, err := s.activeSupportSessionForMachine(r.Context(), machineID)
+	activeSess, hasActive, err := s.activeSupportSessionForMachine(r.Context(), machineID, "")
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed checking active support session")
 		return "", "", false
@@ -340,27 +351,22 @@ func (s *Server) resolveOperationJustification(
 		if ticketRef == "" && reason == "" {
 			reason = fmt.Sprintf("Active support session %s", activeSess.SessionID)
 		}
-		if strings.TrimSpace(rawTicketRef) != "" && pol.RequireTicketRegex != "" {
-			re, rxErr := regexp.Compile(pol.RequireTicketRegex)
-			if rxErr == nil && !re.MatchString(ticketRef) {
-				writeJSONError(w, http.StatusBadRequest, "ERR_TICKET_FORMAT", fmt.Sprintf("ticket reference must match policy regex %q", pol.RequireTicketRegex))
-				return "", "", false
-			}
-		}
-		return ticketRef, reason, true
-	}
-
-	if ticketRef == "" && reason == "" {
+	} else if ticketRef == "" && reason == "" {
 		if missingMsg == "" {
 			missingMsg = "either ticket_ref or reason is required"
 		}
 		writeJSONError(w, http.StatusBadRequest, "ERR_MISSING_TICKET_OR_REASON", missingMsg)
 		return "", "", false
 	}
-	if pol.RequireTicketRegex != "" {
-		re, rxErr := regexp.Compile(pol.RequireTicketRegex)
-		if rxErr == nil && !re.MatchString(ticketRef) {
-			writeJSONError(w, http.StatusBadRequest, "ERR_TICKET_FORMAT", fmt.Sprintf("ticket reference must match policy regex %q", pol.RequireTicketRegex))
+
+	if pat := strings.TrimSpace(pol.RequireTicketRegex); pat != "" {
+		re, rxErr := regexp.Compile(pat)
+		if rxErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "ERR_INVALID_POLICY", "configured ticket regex policy is invalid")
+			return "", "", false
+		}
+		if !re.MatchString(ticketRef) {
+			writeJSONError(w, http.StatusBadRequest, "ERR_TICKET_FORMAT", fmt.Sprintf("ticket reference must match policy regex %q", pat))
 			return "", "", false
 		}
 	}
@@ -397,6 +403,9 @@ func (s *Server) handleListMachineElevatedApps(w http.ResponseWriter, r *http.Re
 	apps := resp.Apps
 	if apps == nil {
 		apps = []protocol.ElevatedAppInfo{}
+	}
+	for i := range apps {
+		apps[i].Args = redactCommandArgs(apps[i].Args)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
@@ -455,23 +464,20 @@ func (s *Server) handleLaunchMachineElevatedApp(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// Enforce step-up TOTP verification if the operator has a confirmed TOTP enrollment.
-	var secret string
-	var confirmed int
-	totpErr := s.store.db.QueryRowContext(r.Context(), "SELECT secret_b32, confirmed FROM user_totp WHERE username = ?", id.Subject).Scan(&secret, &confirmed)
-	if totpErr == nil && confirmed != 0 {
-		code := strings.TrimSpace(req.TOTPCode)
-		if code == "" {
-			writeJSONError(w, http.StatusForbidden, "ERR_STEPUP_TOTP_REQUIRED", "step-up TOTP verification code is required for elevated app launch")
-			return
-		}
-		if !VerifyTOTPCode(secret, code, time.Now().UTC()) {
+	if status, code, msg, ok := s.verifyStepUpTOTP(r.Context(), id, req.TOTPCode); !ok {
+		if code == "ERR_INVALID_TOTP" {
 			_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "ELEVATED_APP_STEPUP_FAILED", m.ID, req.TicketRef, map[string]string{
 				"hostname": m.Hostname,
 			})
-			writeJSONError(w, http.StatusForbidden, "ERR_INVALID_TOTP", "invalid TOTP step-up verification code")
-			return
 		}
+		writeJSONError(w, status, code, msg)
+		return
+	}
+
+	workingDir := strings.TrimSpace(req.WorkingDir)
+	if err := validateEndpointLocalPath(workingDir, true); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_PATH", fmt.Sprintf("invalid working_dir: %v", err))
+		return
 	}
 
 	var presetID, executable string
@@ -517,7 +523,7 @@ func (s *Server) handleLaunchMachineElevatedApp(w http.ResponseWriter, r *http.R
 		pamAcct string
 	)
 	for attempt := 0; attempt < 2; attempt++ {
-		lease, ok := s.acquireFilePAM(w, r, id, req.PAMDomain, req.PAMUsername, req.PAMPassword)
+		lease, ok := s.acquireAdminPAM(w, r, id, req.PAMDomain, req.PAMUsername, req.PAMPassword)
 		if !ok {
 			return
 		}
@@ -546,7 +552,7 @@ func (s *Server) handleLaunchMachineElevatedApp(w http.ResponseWriter, r *http.R
 			Preset:      presetID,
 			Executable:  executable,
 			Args:        args,
-			WorkingDir:  strings.TrimSpace(req.WorkingDir),
+			WorkingDir:  workingDir,
 			TicketRef:   req.TicketRef,
 			Actor:       id.Subject,
 			ExpiresAt:   expiresAt,
@@ -592,6 +598,7 @@ func (s *Server) handleLaunchMachineElevatedApp(w http.ResponseWriter, r *http.R
 	pid := 0
 	if resp.App != nil {
 		pid = resp.App.PID
+		resp.App.Args = redactCommandArgs(resp.App.Args)
 	}
 	auditMeta := map[string]any{
 		"app_id":       appID,
@@ -599,6 +606,7 @@ func (s *Server) handleLaunchMachineElevatedApp(w http.ResponseWriter, r *http.R
 		"preset":       presetID,
 		"executable":   executable,
 		"args":         redactedArgs,
+		"working_dir":  workingDir,
 		"reason":       req.Reason,
 		"pid":          pid,
 		"pam_provider": pamProv,

@@ -142,9 +142,9 @@ func TestRelayClientDynamicTargetRetargeting(t *testing.T) {
 		t.Fatalf("UpdateUDPRelayTarget(loopback): %v", err)
 	}
 
-	// 3. Incoming FrameTypeMedia from console is verified and routed to 127.0.0.1:58210.
+	// 3. Incoming FrameTypeMedia from console is verified (seq + HMAC) and routed to 127.0.0.1:58210.
 	browserPayload := []byte("stun-binding-request")
-	consoleConn.rxCh <- protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, []byte(hmacKey), browserPayload)
+	consoleConn.rxCh <- protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, []byte(hmacKey), protocol.EncodeMediaPayload(1, browserPayload))
 
 	select {
 	case out := <-localConn.txCh:
@@ -153,6 +153,14 @@ func TestRelayClientDynamicTargetRetargeting(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for forwarded packet to retargeted TailRTC port")
+	}
+
+	// Replayed sequence number must be dropped.
+	consoleConn.rxCh <- protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, []byte(hmacKey), protocol.EncodeMediaPayload(1, browserPayload))
+	select {
+	case dup := <-localConn.txCh:
+		t.Fatalf("expected replayed packet dropped, got addr=%v data=%q", dup.addr, dup.data)
+	case <-time.After(50 * time.Millisecond):
 	}
 
 	// 4. Unauthorized source packet on localConn is dropped; genuine reply locks source and wraps to consoleConn.
@@ -175,8 +183,9 @@ func TestRelayClientDynamicTargetRetargeting(t *testing.T) {
 		if err := replyFrame.VerifyHMAC([]byte(hmacKey)); err != nil {
 			t.Fatalf("reply HMAC verify failed: %v", err)
 		}
-		if !bytes.Equal(replyFrame.Payload, replyPayload) {
-			t.Fatalf("reply payload mismatch: got %q, want %q", replyFrame.Payload, replyPayload)
+		seq, media, err := protocol.DecodeMediaPayload(replyFrame.Payload)
+		if err != nil || seq != 1 || !bytes.Equal(media, replyPayload) {
+			t.Fatalf("reply payload mismatch: seq=%d media=%q err=%v want=%q", seq, media, err, replyPayload)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for wrapped TailRTC reply on consoleConn")

@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tier2-support/internal/protocol"
@@ -40,22 +41,27 @@ type RelayCommandSender interface {
 
 // RelayRoute tracks active HTTP/yamux streams and UDP 3478 NAT bindings for a single support session.
 type RelayRoute struct {
-	SessionID          string
-	SessionUUID        [16]byte
-	MachineID          string
-	TechnicianID       string
-	EphemeralToken     string
-	HMACKey            []byte
-	ICEUfrag           string
-	AgentAddr          *net.UDPAddr
-	BrowserAddr        *net.UDPAddr
-	ExpiresAt          time.Time
-	agentMediaLogged   bool
-	browserMediaLogged bool
-	activeWS           int
-	lastBrowserMedia   time.Time
-	viewerConnected    bool
-	mediaIdleTimer     *time.Timer
+	SessionID            string
+	SessionUUID          [16]byte
+	MachineID            string
+	TechnicianID         string
+	EphemeralToken       string
+	HMACKey              []byte
+	ICEUfrag             string
+	ICEPwd               string
+	ViewerIP             net.IP
+	AgentAddr            *net.UDPAddr
+	BrowserAddr          *net.UDPAddr
+	ExpiresAt            time.Time
+	lastRegisterTS       time.Time
+	mediaReplay          protocol.ReplayWindow
+	outboundSeq          atomic.Uint64
+	lastActivityUnixNano atomic.Int64
+	agentMediaLogged     bool
+	browserMediaLogged   bool
+	activeWS             int
+	lastBrowserMedia     time.Time
+	viewerConnected      bool
 }
 
 // Relay multiplexes /viewer/{session_id}/* HTTP/SDP traffic and single-port UDP 3478 WebRTC media.
@@ -66,13 +72,18 @@ type Relay struct {
 	streamOpener  StreamOpener
 	onViewerState func(sessionID string, connected bool)
 
-	mu        sync.RWMutex
-	routes    map[string]*RelayRoute
-	byUUID    map[[16]byte]*RelayRoute
-	byUfrag   map[string]*RelayRoute
-	byBrowser map[string]*RelayRoute
-	streams   map[string]map[io.Closer]struct{}
-	udpConn   *net.UDPConn
+	mu           sync.RWMutex
+	routes       map[string]*RelayRoute
+	byUUID       map[[16]byte]*RelayRoute
+	byUfrag      map[string]*RelayRoute
+	byBrowser    map[string]*RelayRoute
+	streams      map[string]map[io.Closer]struct{}
+	viewerConns  map[string]map[io.Closer]struct{}
+	udpConn      *net.UDPConn
+	sweepStarted bool
+	sweepStop    chan struct{}
+	sweepDone    chan struct{}
+	closeOnce    sync.Once
 }
 
 // NewRelay constructs a Console HTTP/SDP/UDP relay engine.
@@ -89,7 +100,119 @@ func NewRelay(store *Store, publicUDPIP string, publicPort int) *Relay {
 		byUfrag:     make(map[string]*RelayRoute),
 		byBrowser:   make(map[string]*RelayRoute),
 		streams:     make(map[string]map[io.Closer]struct{}),
+		viewerConns: make(map[string]map[io.Closer]struct{}),
+		sweepStop:   make(chan struct{}),
+		sweepDone:   make(chan struct{}),
 	}
+}
+
+func (rl *Relay) ensureSweeper() {
+	rl.mu.Lock()
+	if rl.sweepStarted {
+		rl.mu.Unlock()
+		return
+	}
+	rl.sweepStarted = true
+	stop := rl.sweepStop
+	done := rl.sweepDone
+	rl.mu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case now := <-ticker.C:
+				rl.sweepIdleViewers(now)
+			}
+		}
+	}()
+}
+
+func (rl *Relay) sweepIdleViewers(now time.Time) {
+	type transition struct {
+		sessID    string
+		connected bool
+		cb        func(string, bool)
+	}
+	var transitions []transition
+	rl.mu.Lock()
+	for sessID, route := range rl.routes {
+		if ch, conn, cb := rl.updateRouteViewerStateLocked(route, now); ch && cb != nil {
+			transitions = append(transitions, transition{sessID: sessID, connected: conn, cb: cb})
+		}
+	}
+	rl.mu.Unlock()
+	for _, tr := range transitions {
+		tr.cb(tr.sessID, tr.connected)
+	}
+}
+
+// Close stops background idle sweeping, closes the UDP listener, and purges all active routes and streams.
+func (rl *Relay) Close() {
+	if rl == nil {
+		return
+	}
+	rl.closeOnce.Do(func() {
+		close(rl.sweepStop)
+		rl.mu.Lock()
+		conn := rl.udpConn
+		rl.udpConn = nil
+		started := rl.sweepStarted
+		rl.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if started {
+			<-rl.sweepDone
+		}
+		rl.PurgeAll()
+	})
+}
+
+// CloseViewerForSession closes all active viewer streams and WebSocket connections owned by operator session sessID.
+func (rl *Relay) CloseViewerForSession(sessID string) {
+	if rl == nil || strings.TrimSpace(sessID) == "" {
+		return
+	}
+	rl.mu.Lock()
+	conns := rl.viewerConns[sessID]
+	delete(rl.viewerConns, sessID)
+	rl.mu.Unlock()
+	for c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (rl *Relay) trackViewerConn(userSessID string, c io.Closer) {
+	if userSessID == "" || c == nil {
+		return
+	}
+	rl.mu.Lock()
+	set, ok := rl.viewerConns[userSessID]
+	if !ok {
+		set = make(map[io.Closer]struct{})
+		rl.viewerConns[userSessID] = set
+	}
+	set[c] = struct{}{}
+	rl.mu.Unlock()
+}
+
+func (rl *Relay) untrackViewerConn(userSessID string, c io.Closer) {
+	if userSessID == "" || c == nil {
+		return
+	}
+	rl.mu.Lock()
+	if set, ok := rl.viewerConns[userSessID]; ok {
+		delete(set, c)
+		if len(set) == 0 {
+			delete(rl.viewerConns, userSessID)
+		}
+	}
+	rl.mu.Unlock()
 }
 
 // SetStreamOpener sets the yamux stream opener used by /viewer/{id}/*.
@@ -148,8 +271,13 @@ func (rl *Relay) RegisterSession(sess Session) error {
 	if existing, ok := rl.routes[sess.ID]; ok {
 		route.AgentAddr = existing.AgentAddr
 		route.BrowserAddr = existing.BrowserAddr
+		route.ViewerIP = existing.ViewerIP
+		route.lastRegisterTS = existing.lastRegisterTS
 		if route.ICEUfrag == "" {
 			route.ICEUfrag = existing.ICEUfrag
+		}
+		if route.ICEPwd == "" {
+			route.ICEPwd = existing.ICEPwd
 		}
 		if route.EphemeralToken == "" {
 			route.EphemeralToken = existing.EphemeralToken
@@ -168,17 +296,27 @@ func (rl *Relay) RegisterSession(sess Session) error {
 
 // BindUfrag associates a TailRemote ICE ufrag with an active session route.
 func (rl *Relay) BindUfrag(sessionID, ufrag string) {
-	if sessionID == "" || ufrag == "" {
+	rl.BindICEParams(sessionID, ufrag, "")
+}
+
+// BindICEParams associates a TailRemote ICE ufrag and optional ice-pwd with an active session route.
+func (rl *Relay) BindICEParams(sessionID, ufrag, icePwd string) {
+	if sessionID == "" || (ufrag == "" && icePwd == "") {
 		return
 	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	if route, ok := rl.routes[sessionID]; ok {
-		if route.ICEUfrag != "" && route.ICEUfrag != ufrag {
-			delete(rl.byUfrag, route.ICEUfrag)
+		if ufrag != "" {
+			if route.ICEUfrag != "" && route.ICEUfrag != ufrag && rl.byUfrag[route.ICEUfrag] == route {
+				delete(rl.byUfrag, route.ICEUfrag)
+			}
+			route.ICEUfrag = ufrag
+			rl.byUfrag[ufrag] = route
 		}
-		route.ICEUfrag = ufrag
-		rl.byUfrag[ufrag] = route
+		if icePwd != "" {
+			route.ICEPwd = icePwd
+		}
 	}
 }
 
@@ -201,21 +339,23 @@ func (rl *Relay) RemoveSession(sessionID string) {
 	route, ok := rl.routes[sessionID]
 	if ok {
 		delete(rl.routes, sessionID)
-		delete(rl.byUUID, route.SessionUUID)
-		if route.ICEUfrag != "" {
+		if rl.byUUID[route.SessionUUID] == route {
+			delete(rl.byUUID, route.SessionUUID)
+		}
+		if route.ICEUfrag != "" && rl.byUfrag[route.ICEUfrag] == route {
 			delete(rl.byUfrag, route.ICEUfrag)
 		}
 		if route.BrowserAddr != nil {
-			delete(rl.byBrowser, route.BrowserAddr.String())
-		}
-		if route.mediaIdleTimer != nil {
-			route.mediaIdleTimer.Stop()
-			route.mediaIdleTimer = nil
+			key := route.BrowserAddr.String()
+			if rl.byBrowser[key] == route {
+				delete(rl.byBrowser, key)
+			}
 		}
 		for i := range route.HMACKey {
 			route.HMACKey[i] = 0
 		}
 		route.EphemeralToken = ""
+		route.ICEPwd = ""
 	}
 	conns := rl.streams[sessionID]
 	delete(rl.streams, sessionID)
@@ -241,11 +381,17 @@ func (rl *Relay) PurgeAll() {
 			toClose = append(toClose, c)
 		}
 	}
+	for _, set := range rl.viewerConns {
+		for c := range set {
+			toClose = append(toClose, c)
+		}
+	}
 	rl.routes = make(map[string]*RelayRoute)
 	rl.byUUID = make(map[[16]byte]*RelayRoute)
 	rl.byUfrag = make(map[string]*RelayRoute)
 	rl.byBrowser = make(map[string]*RelayRoute)
 	rl.streams = make(map[string]map[io.Closer]struct{})
+	rl.viewerConns = make(map[string]map[io.Closer]struct{})
 	rl.mu.Unlock()
 
 	for _, c := range toClose {
@@ -285,6 +431,7 @@ func (rl *Relay) StartUDPServer(ctx context.Context, listenAddr string) (net.Add
 	rl.mu.Lock()
 	rl.udpConn = conn
 	rl.mu.Unlock()
+	rl.ensureSweeper()
 
 	go func() {
 		<-ctx.Done()
@@ -360,6 +507,12 @@ func (rl *Relay) handleAgentPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPWri
 		var agentSessID string
 		rl.mu.Lock()
 		if r, exists := rl.byUUID[frame.SessionUUID]; exists {
+			if !r.lastRegisterTS.IsZero() && !ts.After(r.lastRegisterTS) {
+				rl.mu.Unlock()
+				slog.Debug("UDP relay dropped replayed agent register", "session_id", sessID, "src", srcAddr.String())
+				return
+			}
+			r.lastRegisterTS = ts
 			if r.AgentAddr == nil || r.AgentAddr.String() != srcAddr.String() {
 				registeredAddr = srcAddr.String()
 				agentSessID = r.SessionID
@@ -371,6 +524,11 @@ func (rl *Relay) handleAgentPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPWri
 			slog.Info("UDP relay agent registered", "session_id", agentSessID, "agent_addr", registeredAddr)
 		}
 	case protocol.FrameTypeMedia:
+		seq, media, err := protocol.DecodeMediaPayload(frame.Payload)
+		if err != nil {
+			slog.Debug("UDP relay dropped malformed agent media frame", "session_id", sessID, "src", srcAddr.String(), "error", err)
+			return
+		}
 		var firstMedia bool
 		rl.mu.Lock()
 		r, exists := rl.byUUID[frame.SessionUUID]
@@ -378,7 +536,10 @@ func (rl *Relay) handleAgentPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPWri
 			rl.mu.Unlock()
 			return
 		}
-		r.AgentAddr = copyUDPAddr(srcAddr)
+		if !r.mediaReplay.Accept(seq) {
+			rl.mu.Unlock()
+			return
+		}
 		browserAddr := copyUDPAddr(r.BrowserAddr)
 		if browserAddr != nil && !r.agentMediaLogged {
 			r.agentMediaLogged = true
@@ -387,39 +548,66 @@ func (rl *Relay) handleAgentPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPWri
 		rl.mu.Unlock()
 
 		if firstMedia {
-			slog.Debug("UDP relay forwarding agent media to browser", "session_id", sessID, "agent_addr", srcAddr.String(), "browser_addr", browserAddr.String(), "bytes", len(frame.Payload))
+			slog.Debug("UDP relay forwarding agent media to browser", "session_id", sessID, "agent_addr", srcAddr.String(), "browser_addr", browserAddr.String(), "bytes", len(media))
 		}
-		if browserAddr != nil && conn != nil && len(frame.Payload) > 0 {
-			_, _ = conn.WriteToUDP(frame.Payload, browserAddr)
+		if browserAddr != nil && conn != nil && len(media) > 0 {
+			_, _ = conn.WriteToUDP(media, browserAddr)
 		}
 	}
 }
 
 func (rl *Relay) handleBrowserPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPWriter) {
+	rl.ensureSweeper()
 	var route *RelayRoute
 	var browserBound bool
-	var boundSessID, boundUfrag string
-	var stunUfrag, stunRemoteUfrag string
+	var boundSessID string
 	var isSTUN bool
-	if localUfrag, remoteUfrag, ok := protocol.ExtractSTUNUsername(pkt); ok && localUfrag != "" {
+	if localUfrag, _, ok := protocol.ExtractSTUNUsername(pkt); ok && localUfrag != "" {
 		isSTUN = true
-		stunUfrag = localUfrag
-		stunRemoteUfrag = remoteUfrag
-		rl.mu.Lock()
-		if r, exists := rl.byUfrag[localUfrag]; exists && time.Now().UTC().Before(r.ExpiresAt) {
-			if r.BrowserAddr == nil || r.BrowserAddr.String() != srcAddr.String() {
-				if r.BrowserAddr != nil {
-					delete(rl.byBrowser, r.BrowserAddr.String())
-				}
-				browserBound = true
-				boundSessID = r.SessionID
-				boundUfrag = localUfrag
-			}
-			r.BrowserAddr = copyUDPAddr(srcAddr)
-			rl.byBrowser[srcAddr.String()] = r
-			route = r
+		rl.mu.RLock()
+		candidate, exists := rl.byUfrag[localUfrag]
+		var icePwd string
+		var viewerIP net.IP
+		var expiresAt time.Time
+		if exists {
+			icePwd = candidate.ICEPwd
+			viewerIP = candidate.ViewerIP
+			expiresAt = candidate.ExpiresAt
 		}
-		rl.mu.Unlock()
+		rl.mu.RUnlock()
+
+		if exists && time.Now().UTC().Before(expiresAt) {
+			if icePwd != "" && !protocol.VerifySTUNMessageIntegrity(pkt, icePwd) {
+				slog.Debug("UDP relay dropped STUN packet with invalid MESSAGE-INTEGRITY", "src", srcAddr.String())
+				return
+			}
+			if len(viewerIP) > 0 && srcAddr != nil && srcAddr.IP != nil {
+				vLoop := viewerIP.IsLoopback()
+				sLoop := srcAddr.IP.IsLoopback()
+				sameFam := (viewerIP.To4() != nil) == (srcAddr.IP.To4() != nil)
+				if vLoop != sLoop || (!vLoop && sameFam && !viewerIP.Equal(srcAddr.IP)) {
+					slog.Debug("UDP relay dropped STUN packet from unexpected IP", "src", srcAddr.String())
+					return
+				}
+			}
+			rl.mu.Lock()
+			if r, still := rl.byUfrag[localUfrag]; still && r == candidate && time.Now().UTC().Before(r.ExpiresAt) {
+				if r.BrowserAddr == nil || r.BrowserAddr.String() != srcAddr.String() {
+					if r.BrowserAddr != nil {
+						oldKey := r.BrowserAddr.String()
+						if rl.byBrowser[oldKey] == r {
+							delete(rl.byBrowser, oldKey)
+						}
+					}
+					browserBound = true
+					boundSessID = r.SessionID
+				}
+				r.BrowserAddr = copyUDPAddr(srcAddr)
+				rl.byBrowser[srcAddr.String()] = r
+				route = r
+			}
+			rl.mu.Unlock()
+		}
 	} else {
 		rl.mu.RLock()
 		if r, exists := rl.byBrowser[srcAddr.String()]; exists && time.Now().UTC().Before(r.ExpiresAt) {
@@ -429,7 +617,7 @@ func (rl *Relay) handleBrowserPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPW
 	}
 
 	if isSTUN {
-		slog.Debug("UDP relay browser STUN packet", "src", srcAddr.String(), "local_ufrag", stunUfrag, "remote_ufrag", stunRemoteUfrag, "matched_route", route != nil, "bytes", len(pkt))
+		slog.Debug("UDP relay browser STUN packet", "src", srcAddr.String(), "matched_route", route != nil, "bytes", len(pkt))
 	}
 	if route == nil {
 		return
@@ -447,23 +635,8 @@ func (rl *Relay) handleBrowserPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPW
 	}
 	now := time.Now()
 	route.lastBrowserMedia = now
+	route.lastActivityUnixNano.Store(now.UnixNano())
 	stateChanged, stateConnected, stateCB := rl.updateRouteViewerStateLocked(route, now)
-	if route.mediaIdleTimer != nil {
-		route.mediaIdleTimer.Stop()
-	}
-	routeRef := route
-	route.mediaIdleTimer = time.AfterFunc(5*time.Second, func() {
-		var ch, conn bool
-		var cb func(string, bool)
-		rl.mu.Lock()
-		if curRoute, ok := rl.routes[sessID]; ok && curRoute == routeRef {
-			ch, conn, cb = rl.updateRouteViewerStateLocked(curRoute, time.Now())
-		}
-		rl.mu.Unlock()
-		if ch && cb != nil {
-			cb(sessID, conn)
-		}
-	})
 	rl.mu.Unlock()
 	if stateChanged && stateCB != nil {
 		stateCB(sessID, stateConnected)
@@ -471,9 +644,9 @@ func (rl *Relay) handleBrowserPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPW
 
 	if browserBound {
 		if agentAddr != nil {
-			slog.Info("UDP relay browser bound", "session_id", boundSessID, "browser_addr", srcAddr.String(), "ufrag", boundUfrag, "agent_registered", true)
+			slog.Info("UDP relay browser bound", "session_id", boundSessID, "browser_addr", srcAddr.String(), "agent_registered", true)
 		} else {
-			slog.Warn("UDP relay browser packet waiting for agent registration", "session_id", boundSessID, "browser_addr", srcAddr.String(), "ufrag", boundUfrag)
+			slog.Warn("UDP relay browser packet waiting for agent registration", "session_id", boundSessID, "browser_addr", srcAddr.String())
 		}
 	}
 	if firstMedia {
@@ -483,7 +656,9 @@ func (rl *Relay) handleBrowserPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPW
 	if agentAddr == nil || len(hmacKey) == 0 || conn == nil {
 		return
 	}
-	framed := protocol.EncodeUDPFrame(protocol.FrameTypeMedia, sessionUUID, hmacKey, pkt)
+	seq := route.outboundSeq.Add(1)
+	wrapped := protocol.EncodeMediaPayload(seq, pkt)
+	framed := protocol.EncodeUDPFrame(protocol.FrameTypeMedia, sessionUUID, hmacKey, wrapped)
 	_, _ = conn.WriteToUDP(framed, agentAddr)
 }
 
@@ -511,26 +686,6 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 		subPath = "/" + parts[1]
 	}
 
-	// Block TailRemote's built-in file transfer endpoints per CyFun policy so every
-	// file movement passes through the Console's audited File Transfer tab.
-	if subPath == "/api/files" || strings.HasPrefix(subPath, "/api/files/") {
-		if rl.store != nil {
-			_, _ = rl.store.AppendAudit(r.Context(), id.Subject, id.Role, "TAILREMOTE_FILE_TRANSFER_BLOCKED", "", "", map[string]string{
-				"session_id": sessionID,
-				"sub_path":   subPath,
-				"method":     r.Method,
-				"reason":     "disabled_by_cyfun_policy",
-			})
-		}
-		writeJSONError(
-			w,
-			http.StatusForbidden,
-			"ERR_TAILREMOTE_FILE_TRANSFER_DISABLED",
-			"TailRemote built-in file transfer is disabled by CyFun policy; use the audited File Transfer tab in the Console.",
-		)
-		return
-	}
-
 	sess, err := rl.lookupViewerSession(r.Context(), sessionID)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "ERR_SESSION_NOT_FOUND", "session not found")
@@ -551,6 +706,48 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 	if sess.EphemeralToken == "" {
 		writeJSONError(w, http.StatusServiceUnavailable, "ERR_SESSION_NOT_READY", "endpoint tunnel is not ready yet")
 		return
+	}
+
+	// Block TailRemote's built-in file transfer endpoints per CyFun policy so every
+	// file movement passes through the Console's audited File Transfer tab.
+	if subPath == "/api/files" || strings.HasPrefix(subPath, "/api/files/") {
+		if rl.store != nil {
+			_, _ = rl.store.AppendAudit(r.Context(), id.Subject, id.Role, "TAILREMOTE_FILE_TRANSFER_BLOCKED", sess.MachineID, sess.TicketRef, map[string]string{
+				"session_id": sessionID,
+				"sub_path":   subPath,
+				"method":     r.Method,
+				"reason":     "disabled_by_cyfun_policy",
+			})
+		}
+		writeJSONError(
+			w,
+			http.StatusForbidden,
+			"ERR_TAILREMOTE_FILE_TRANSFER_DISABLED",
+			"TailRemote built-in file transfer is disabled by CyFun policy; use the audited File Transfer tab in the Console.",
+		)
+		return
+	}
+
+	isUpgrade := r.Header.Get("Upgrade") != ""
+	if origin := r.Header.Get("Origin"); origin != "" && (isUpgrade || (r.Method != http.MethodGet && r.Method != http.MethodHead)) {
+		if ou, parseErr := url.Parse(origin); parseErr != nil || !strings.EqualFold(ou.Host, r.Host) {
+			writeJSONError(w, http.StatusForbidden, "ERR_INVALID_ORIGIN", "cross-origin viewer request rejected")
+			return
+		}
+	}
+
+	if host, _, splitErr := net.SplitHostPort(r.RemoteAddr); splitErr == nil {
+		if parsedIP := net.ParseIP(host); parsedIP != nil {
+			rl.mu.Lock()
+			if route := rl.routes[sessionID]; route != nil && route.ViewerIP == nil {
+				route.ViewerIP = parsedIP
+			}
+			rl.mu.Unlock()
+		}
+	}
+
+	if !isUpgrade && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
 	}
 
 	rl.mu.RLock()
@@ -575,7 +772,9 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 		return
 	}
 	rl.trackStream(sessionID, stream)
+	rl.trackViewerConn(id.SessionID, stream)
 	defer func() {
+		rl.untrackViewerConn(id.SessionID, stream)
 		rl.untrackStream(sessionID, stream)
 		_ = stream.Close()
 	}()
@@ -594,24 +793,18 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 	outReq.URL = targetURL
 	outReq.RequestURI = ""
 	outReq.Host = "127.0.0.1:7444"
-	outReq.Header = r.Header.Clone()
+	outReq.Header = filterViewerRequestHeaders(r.Header, isUpgrade)
 	outReq.Header.Set("Authorization", "Bearer "+sess.EphemeralToken)
 	outReq.Header.Set("Accept-Encoding", "identity")
-	outReq.Header.Del("X-Forwarded-For")
-	outReq.Header.Del("X-Forwarded-Host")
-	outReq.Header.Del("X-Forwarded-Proto")
-	outReq.Header.Del("Forwarded")
-	outReq.Header.Del("Tailscale-Funnel-Request")
-	if outReq.Header.Get("Origin") != "" {
+	if r.Header.Get("Origin") != "" {
 		outReq.Header.Set("Origin", "http://127.0.0.1:7444")
 	}
-	if outReq.Header.Get("Referer") != "" {
+	if r.Header.Get("Referer") != "" {
 		outReq.Header.Set("Referer", "http://127.0.0.1:7444"+subPath)
 	}
-	if outReq.Header.Get("Upgrade") == "" {
+	if !isUpgrade {
 		outReq.Header.Set("Connection", "close")
 	}
-	outReq.Header.Del("Cookie")
 	for _, c := range r.Cookies() {
 		if c.Name != "tier2_session" && !strings.EqualFold(c.Name, "tr_direct") {
 			outReq.AddCookie(c)
@@ -645,7 +838,22 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 		if err != nil {
 			return
 		}
-		defer func() { _ = clientConn.Close() }()
+		rl.trackViewerConn(id.SessionID, clientConn)
+		defer func() {
+			rl.untrackViewerConn(id.SessionID, clientConn)
+			_ = clientConn.Close()
+		}()
+		if cookies := resp.Header.Values("Set-Cookie"); len(cookies) > 0 {
+			resp.Header.Del("Set-Cookie")
+			viewerBase := "/viewer/" + sessionID
+			for _, v := range cookies {
+				cookieName, _, _ := strings.Cut(v, "=")
+				if strings.EqualFold(strings.TrimSpace(cookieName), "tr_direct") {
+					continue
+				}
+				resp.Header.Add("Set-Cookie", rewriteViewerSetCookie(v, viewerBase+"/"))
+			}
+		}
 		var stateChanged, stateConnected bool
 		var stateCB func(string, bool)
 		rl.mu.Lock()
@@ -702,9 +910,11 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 		bodyBytes = rewriteViewerManifest(bodyBytes, viewerBase)
 	case strings.Contains(contentType, "sdp") || strings.Contains(contentType, "json") || strings.Contains(subPath, "offer") || strings.Contains(subPath, "answer"):
 		res := RewriteSDPBodyEx(bodyBytes, contentType, rl.publicUDPIP, rl.publicPort)
-		if res.Ufrag != "" {
-			rl.BindUfrag(sessionID, res.Ufrag)
-			_, _ = rl.store.db.ExecContext(r.Context(), "UPDATE sessions SET ice_ufrag = ? WHERE id = ?", res.Ufrag, sessionID)
+		if res.Ufrag != "" || res.ICEPwd != "" {
+			rl.BindICEParams(sessionID, res.Ufrag, res.ICEPwd)
+			if res.Ufrag != "" {
+				_, _ = rl.store.db.ExecContext(r.Context(), "UPDATE sessions SET ice_ufrag = ? WHERE id = ?", res.Ufrag, sessionID)
+			}
 		}
 		if res.TargetPort > 0 {
 			if sender, ok := opener.(RelayCommandSender); ok {
@@ -718,7 +928,6 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 			}
 			slog.Info("viewer SDP rewritten",
 				"session_id", sessionID,
-				"ice_ufrag", res.Ufrag,
 				"tailrtc_ip", res.TargetIP,
 				"tailrtc_port", res.TargetPort,
 				"public_udp", fmt.Sprintf("%s:%d", rl.publicUDPIP, rl.publicPort),
@@ -730,7 +939,9 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 	}
 
 	for k, vals := range resp.Header {
-		if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") || strings.EqualFold(k, "Content-Encoding") {
+		if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") || strings.EqualFold(k, "Content-Encoding") ||
+			strings.EqualFold(k, "Content-Security-Policy") || strings.EqualFold(k, "Content-Security-Policy-Report-Only") ||
+			strings.EqualFold(k, "X-Frame-Options") {
 			continue
 		}
 		for _, v := range vals {
@@ -747,6 +958,7 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 			w.Header().Add(k, v)
 		}
 	}
+	w.Header().Set("Content-Security-Policy", buildViewerCSP(r, viewerBase))
 	slog.Debug("viewer proxy response",
 		"session_id", sessionID,
 		"sub_path", subPath,
@@ -899,7 +1111,7 @@ func rewriteViewerHTML(htmlBytes []byte, viewerBase string) []byte {
 	})
 
 	baseJSON, _ := json.Marshal(viewerBase)
-	boot := `<style>` + viewerToolbarCSS + `</style><script>(function(){var b=` + string(baseJSON) + `;var o=location.origin;function rw(u){if(u&&typeof u==='object'&&'href'in u)u=u.href;if(typeof u!=='string')return u;if(u[0]==='/'&&u[1]!=='/'){return(u===b||u.indexOf(b+'/')===0)?u:b+u;}if(u.indexOf(o+'/')===0){var p=u.slice(o.length);return(p===b||p.indexOf(b+'/')===0)?u:o+b+p;}return u;}var of=window.fetch;if(of)window.fetch=function(i,n){return of.call(this,typeof i==='string'?rw(i):i,n);};var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=[].slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};var ow=window.WebSocket;if(ow)window.WebSocket=function(u,p){var wu=u;if(typeof wu==='string'){if(wu[0]==='/'&&wu[1]!=='/'){wu=rw(wu);}else{var wo=o.replace(/^http/,'ws');if(wu.indexOf(wo+'/')===0){var wp=wu.slice(wo.length);if(wp!==b&&wp.indexOf(b+'/')!==0)wu=wo+b+wp;}}}return p!==undefined?new ow(wu,p):new ow(wu);};if(ow)window.WebSocket.prototype=ow.prototype;var hrs=history.replaceState,hps=history.pushState;if(hrs)history.replaceState=function(s,t,u){return hrs.call(this,s,t,u!=null?rw(String(u)):u);};if(hps)history.pushState=function(s,t,u){return hps.call(this,s,t,u!=null?rw(String(u)):u);};function blkDrop(e){var dt=e.dataTransfer;if(dt&&((dt.types&&Array.prototype.indexOf.call(dt.types,'Files')>=0)||(dt.files&&dt.files.length>0))){e.preventDefault();e.stopImmediatePropagation();}}window.addEventListener('dragover',blkDrop,true);window.addEventListener('drop',blkDrop,true);` + viewerToolbarJS + `})();</script>`
+	boot := `<style>` + viewerToolbarCSS + `</style><script>(function(){var b=` + string(baseJSON) + `;var o=location.origin;function rw(u){if(u&&typeof u==='object'&&'href'in u)u=u.href;if(typeof u!=='string')return u;if(u[0]==='/'&&u[1]!=='/'){return(u===b||u.indexOf(b+'/')===0)?u:b+u;}if(u.indexOf(o+'/')===0){var p=u.slice(o.length);return(p===b||p.indexOf(b+'/')===0)?u:o+b+p;}return u;}var of=window.fetch;if(of)window.fetch=function(i,n){if(typeof Request!=='undefined'&&i instanceof Request){i=new Request(rw(i.url),i);}else if(typeof i==='string'||(typeof URL!=='undefined'&&i instanceof URL)){i=rw(i);}return of.call(this,i,n);};var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=[].slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};var ow=window.WebSocket;if(ow)window.WebSocket=function(u,p){var wu=(u&&typeof u==='object'&&'href'in u)?u.href:u;if(typeof wu==='string'){if(wu[0]==='/'&&wu[1]!=='/'){wu=rw(wu);}else{var wo=o.replace(/^http/,'ws');if(wu.indexOf(wo+'/')===0){var wp=wu.slice(wo.length);if(wp!==b&&wp.indexOf(b+'/')!==0)wu=wo+b+wp;}}}return p!==undefined?new ow(wu,p):new ow(wu);};if(ow)window.WebSocket.prototype=ow.prototype;var hrs=history.replaceState,hps=history.pushState;if(hrs)history.replaceState=function(s,t,u){return hrs.call(this,s,t,u!=null?rw(String(u)):u);};if(hps)history.pushState=function(s,t,u){return hps.call(this,s,t,u!=null?rw(String(u)):u);};function blkDrop(e){var dt=e.dataTransfer;if(dt&&((dt.types&&Array.prototype.indexOf.call(dt.types,'Files')>=0)||(dt.files&&dt.files.length>0))){e.preventDefault();e.stopImmediatePropagation();}}window.addEventListener('dragover',blkDrop,true);window.addEventListener('drop',blkDrop,true);` + viewerToolbarJS + `})();</script>`
 
 	if loc := viewerHeadTagRe.FindStringIndex(src); loc != nil {
 		src = src[:loc[1]] + boot + src[loc[1]:]
@@ -935,12 +1147,70 @@ func rewriteViewerManifest(manifestBytes []byte, viewerBase string) []byte {
 	return out
 }
 
+func filterViewerRequestHeaders(in http.Header, isUpgrade bool) http.Header {
+	allowed := map[string]bool{
+		"accept":                   true,
+		"accept-language":          true,
+		"cache-control":            true,
+		"content-type":             true,
+		"content-length":           true,
+		"if-match":                 true,
+		"if-modified-since":        true,
+		"if-none-match":            true,
+		"if-unmodified-since":      true,
+		"pragma":                   true,
+		"range":                    true,
+		"user-agent":               true,
+		"sec-fetch-dest":           true,
+		"sec-fetch-mode":           true,
+		"sec-fetch-site":           true,
+		"sec-websocket-key":        isUpgrade,
+		"sec-websocket-version":    isUpgrade,
+		"sec-websocket-protocol":   isUpgrade,
+		"sec-websocket-extensions": isUpgrade,
+		"upgrade":                  isUpgrade,
+		"connection":               isUpgrade,
+	}
+	out := make(http.Header, len(in))
+	for k, vals := range in {
+		if allowed[strings.ToLower(k)] {
+			out[k] = append([]string(nil), vals...)
+		}
+	}
+	return out
+}
+
+func buildViewerCSP(r *http.Request, viewerBase string) string {
+	scheme := "http"
+	wsScheme := "ws"
+	if isHTTPSRequest(r) {
+		scheme = "https"
+		wsScheme = "wss"
+	}
+	host := r.Host
+	origin := scheme + "://" + host
+	wsOrigin := wsScheme + "://" + host
+	sessionID := strings.TrimPrefix(viewerBase, "/viewer/")
+	return fmt.Sprintf(
+		"default-src 'self'; script-src %s%s/ 'unsafe-inline'; style-src %s%s/ 'unsafe-inline'; img-src %s%s/ data: blob:; media-src %s%s/ blob:; font-src %s%s/ data:; connect-src %s%s/ %s%s/ %s/api/sessions/%s/ %s/api/pam/; frame-src 'none'; child-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+		origin, viewerBase,
+		origin, viewerBase,
+		origin, viewerBase,
+		origin, viewerBase,
+		origin, viewerBase,
+		origin, viewerBase,
+		wsOrigin, viewerBase,
+		origin, sessionID,
+		origin,
+	)
+}
+
 func rewriteViewerLocation(loc, viewerBase string) string {
 	trimmed := strings.TrimSpace(loc)
 	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
 		return prefixViewerPath(trimmed, viewerBase)
 	}
-	return loc
+	return viewerBase + "/"
 }
 
 func rewriteViewerSetCookie(cookieHeader, scopedPath string) string {
@@ -972,20 +1242,22 @@ func (rl *Relay) lookupViewerSession(ctx context.Context, sessionID string) (Ses
 
 	var sess Session
 	var grantID, token, hmacKey, ufrag sql.NullString
+	var viewerConnected sql.NullInt64
 	var endedAt sql.NullTime
 	var endReason sql.NullString
 	err := rl.store.db.QueryRowContext(ctx, `
 		SELECT id, machine_id, technician_id, technician_name, auth_provider, ticket_ref,
-			session_mode, unattended_grant_id, consent_status, status, ephemeral_token,
+			session_mode, unattended_grant_id, consent_status, status, viewer_connected, ephemeral_token,
 			relay_hmac_key, ice_ufrag, started_at, expires_at, ended_at, end_reason
 		FROM sessions WHERE id = ?`, sessionID).Scan(
 		&sess.ID, &sess.MachineID, &sess.TechnicianID, &sess.TechnicianName, &sess.AuthProvider, &sess.TicketRef,
-		&sess.SessionMode, &grantID, &sess.ConsentStatus, &sess.Status, &token,
+		&sess.SessionMode, &grantID, &sess.ConsentStatus, &sess.Status, &viewerConnected, &token,
 		&hmacKey, &ufrag, &sess.StartedAt, &sess.ExpiresAt, &endedAt, &endReason,
 	)
 	if err != nil {
 		return Session{}, err
 	}
+	sess.ViewerConnected = viewerConnected.Valid && viewerConnected.Int64 != 0
 	sess.UnattendedGrantID = grantID.String
 	sess.EphemeralToken = token.String
 	sess.RelayHMACKey = hmacKey.String
@@ -1003,6 +1275,7 @@ func (rl *Relay) lookupViewerSession(ctx context.Context, sessionID string) (Ses
 
 var (
 	iceUfragRe  = regexp.MustCompile(`(?m)^a=ice-ufrag:([^\r\n]+)`)
+	icePwdRe    = regexp.MustCompile(`(?m)^a=ice-pwd:([^\r\n]+)`)
 	candidateRe = regexp.MustCompile(`(?im)^(a=candidate:\S+\s+\d+\s+udp\s+\d+\s+)(\S+)(\s+)(\d+)(\s+typ\s+.*)$`)
 	connAddrRe  = regexp.MustCompile(`(?m)^(c=IN IP4\s+)\S+`)
 )
@@ -1011,6 +1284,7 @@ var (
 type SDPRewriteResult struct {
 	Body       []byte
 	Ufrag      string
+	ICEPwd     string
 	TargetIP   string
 	TargetPort int
 	Changed    bool
@@ -1035,13 +1309,14 @@ func RewriteSDPBodyEx(body []byte, contentType, publicUDPIP string, publicPort i
 		var obj map[string]any
 		if err := json.Unmarshal(body, &obj); err == nil {
 			if rawSDP, ok := obj["sdp"].(string); ok && rawSDP != "" {
-				rewrittenSDP, ufrag, targetIP, targetPort := rewriteRawSDP(rawSDP, publicUDPIP, portStr)
+				rewrittenSDP, ufrag, icePwd, targetIP, targetPort := rewriteRawSDP(rawSDP, publicUDPIP, portStr)
 				obj["sdp"] = rewrittenSDP
 				out, err := json.Marshal(obj)
 				if err == nil {
 					return SDPRewriteResult{
 						Body:       out,
 						Ufrag:      ufrag,
+						ICEPwd:     icePwd,
 						TargetIP:   targetIP,
 						TargetPort: targetPort,
 						Changed:    true,
@@ -1053,10 +1328,11 @@ func RewriteSDPBodyEx(body []byte, contentType, publicUDPIP string, publicPort i
 
 	text := string(body)
 	if strings.Contains(text, "a=ice-ufrag:") || strings.Contains(text, "a=candidate:") {
-		rewritten, ufrag, targetIP, targetPort := rewriteRawSDP(text, publicUDPIP, portStr)
+		rewritten, ufrag, icePwd, targetIP, targetPort := rewriteRawSDP(text, publicUDPIP, portStr)
 		return SDPRewriteResult{
 			Body:       []byte(rewritten),
 			Ufrag:      ufrag,
+			ICEPwd:     icePwd,
 			TargetIP:   targetIP,
 			TargetPort: targetPort,
 			Changed:    true,
@@ -1065,9 +1341,12 @@ func RewriteSDPBodyEx(body []byte, contentType, publicUDPIP string, publicPort i
 	return SDPRewriteResult{Body: body}
 }
 
-func rewriteRawSDP(sdp, publicIP, portStr string) (rewritten, ufrag, targetIP string, targetPort int) {
+func rewriteRawSDP(sdp, publicIP, portStr string) (rewritten, ufrag, icePwd, targetIP string, targetPort int) {
 	if m := iceUfragRe.FindStringSubmatch(sdp); len(m) == 2 {
 		ufrag = strings.TrimSpace(m[1])
+	}
+	if m := icePwdRe.FindStringSubmatch(sdp); len(m) == 2 {
+		icePwd = strings.TrimSpace(m[1])
 	}
 	// Strip TCP, IPv6, and duplicate UDP candidates so browsers exclusively use the multiplexed UDP 3478 socket.
 	lines := strings.Split(strings.ReplaceAll(sdp, "\r\n", "\n"), "\n")
@@ -1107,7 +1386,7 @@ func rewriteRawSDP(sdp, publicIP, portStr string) (rewritten, ufrag, targetIP st
 		line = connAddrRe.ReplaceAllString(line, "${1}"+publicIP)
 		filtered = append(filtered, line)
 	}
-	return strings.Join(filtered, "\r\n"), ufrag, targetIP, targetPort
+	return strings.Join(filtered, "\r\n"), ufrag, icePwd, targetIP, targetPort
 }
 
 func copyUDPAddr(a *net.UDPAddr) *net.UDPAddr {

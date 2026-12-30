@@ -94,6 +94,7 @@ func TestPAMManualModeEndToEndTerminalFilesAndCacheLifecycle(t *testing.T) {
 
 	// 3. Attach mock agent capturing PAM credentials on both terminal and file streams.
 	remoteDir := t.TempDir()
+	const remoteWinDir = `C:\Temp\tier2-pam-test`
 	var (
 		mu             sync.Mutex
 		lastTermCred   *protocol.PAMCredentials
@@ -163,9 +164,9 @@ func TestPAMManualModeEndToEndTerminalFilesAndCacheLifecycle(t *testing.T) {
 			}
 			switch req.Op {
 			case protocol.FileOpList:
-				sendResp(protocol.FileTransferResponse{OK: true, Path: remoteDir, Entries: []protocol.FileEntry{}})
+				sendResp(protocol.FileTransferResponse{OK: true, Path: remoteWinDir, Entries: []protocol.FileEntry{}})
 			case protocol.FileOpMkdir:
-				target := filepath.Join(remoteDir, filepath.Base(req.Path))
+				target := filepath.Join(remoteDir, cleanBaseFilename(req.Path))
 				_ = os.MkdirAll(target, 0o755)
 				sendResp(protocol.FileTransferResponse{OK: true, Path: target})
 			case protocol.FileOpUpload:
@@ -174,9 +175,9 @@ func TestPAMManualModeEndToEndTerminalFilesAndCacheLifecycle(t *testing.T) {
 				dest := filepath.Join(remoteDir, req.Filename)
 				_ = os.WriteFile(dest, buf.Bytes(), 0o600)
 				sum := sha256.Sum256(buf.Bytes())
-				sendResp(protocol.FileTransferResponse{OK: true, Path: dest, Size: req.Size, SHA256: hex.EncodeToString(sum[:])})
+				sendResp(protocol.FileTransferResponse{OK: true, Path: remoteWinDir + `\` + req.Filename, Size: req.Size, SHA256: hex.EncodeToString(sum[:])})
 			case protocol.FileOpDownload:
-				raw, _ := os.ReadFile(req.Path)
+				raw, _ := os.ReadFile(filepath.Join(remoteDir, cleanBaseFilename(req.Path)))
 				sum := sha256.Sum256(raw)
 				sendResp(protocol.FileTransferResponse{OK: true, Path: req.Path, Size: int64(len(raw)), SHA256: hex.EncodeToString(sum[:])})
 				_, _ = stream.Write(raw)
@@ -248,7 +249,7 @@ func TestPAMManualModeEndToEndTerminalFilesAndCacheLifecycle(t *testing.T) {
 	}
 
 	// 5. Because CacheTTLMinutes=15, POST /files/list & POST /files/upload & POST /files/download reuse cached cred.
-	listRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/list", adminCookie, map[string]string{"path": remoteDir})
+	listRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/list", adminCookie, map[string]string{"path": remoteWinDir})
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("POST /files/list expected 200 using cached manual cred, got %d: %s", listRec.Code, listRec.Body.String())
 	}
@@ -262,7 +263,7 @@ func TestPAMManualModeEndToEndTerminalFilesAndCacheLifecycle(t *testing.T) {
 	// Upload + POST download work cleanly with cached cred.
 	var mp bytes.Buffer
 	mw := multipart.NewWriter(&mp)
-	_ = mw.WriteField("dest_dir", remoteDir)
+	_ = mw.WriteField("dest_dir", remoteWinDir)
 	_ = mw.WriteField("ticket_ref", "INC-2003")
 	fw, _ := mw.CreateFormFile("file", "pam.txt")
 	_, _ = fw.Write([]byte("pam-file-body"))
@@ -277,7 +278,7 @@ func TestPAMManualModeEndToEndTerminalFilesAndCacheLifecycle(t *testing.T) {
 	}
 
 	dnRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/download", adminCookie, map[string]string{
-		"path":       filepath.Join(remoteDir, "pam.txt"),
+		"path":       remoteWinDir + `\pam.txt`,
 		"ticket_ref": "INC-2003",
 	})
 	if dnRec.Code != http.StatusOK || dnRec.Body.String() != "pam-file-body" {
@@ -286,7 +287,7 @@ func TestPAMManualModeEndToEndTerminalFilesAndCacheLifecycle(t *testing.T) {
 
 	// 6. Agent returning ERR_PAM_INVALID_CREDENTIALS clears manual cache immediately (no retry).
 	rejectNextFile.Store(true)
-	badRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/list", adminCookie, map[string]string{"path": remoteDir})
+	badRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/list", adminCookie, map[string]string{"path": remoteWinDir})
 	if badRec.Code != http.StatusUnauthorized || !strings.Contains(badRec.Body.String(), protocol.ErrCodePAMInvalidCredentials) {
 		t.Fatalf("expected 401 ERR_PAM_INVALID_CREDENTIALS, got %d: %s", badRec.Code, badRec.Body.String())
 	}
@@ -402,6 +403,21 @@ func TestPAMOpenBaoRetryAndRotationOnFileAndTerminal(t *testing.T) {
 		p, _ := json.Marshal(resp)
 		_ = protocol.WriteFrame(stream, protocol.Envelope{Type: "FILE_RESP", Timestamp: time.Now().UTC(), Payload: p})
 	})
+
+	// Enable elevated terminal + file transfer so OpenBao PAM path is allowed without an interactive session.
+	polRec := doJSONReq(t, handler, http.MethodPut, "/api/policies", adminCookie, Policy{
+		ID:                    "global",
+		ConsentTimeoutSeconds: 45,
+		MaxSessionMinutes:     60,
+		AllowTerminal:         true,
+		AllowElevatedTerminal: true,
+		MaxTerminalMinutes:    15,
+		FileTransferMode:      "both",
+		MaxFileTransferMB:     50,
+	})
+	if polRec.Code != http.StatusOK {
+		t.Fatalf("PUT policy: %d %s", polRec.Code, polRec.Body.String())
+	}
 
 	listRec := doJSONReq(t, handler, http.MethodGet, "/api/machines/"+m.ID+"/files", adminCookie, nil)
 	if listRec.Code != http.StatusOK {

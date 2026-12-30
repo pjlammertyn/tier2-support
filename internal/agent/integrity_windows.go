@@ -25,15 +25,31 @@ import (
 )
 
 var (
-	wintrustDLL        = windows.NewLazySystemDLL("wintrust.dll")
-	procWinVerifyTrust = wintrustDLL.NewProc("WinVerifyTrust")
+	wintrustDLL                        = windows.NewLazySystemDLL("wintrust.dll")
+	procWinVerifyTrust                 = wintrustDLL.NewProc("WinVerifyTrust")
+	procWTHelperProvDataFromStateData  = wintrustDLL.NewProc("WTHelperProvDataFromStateData")
+	procWTHelperGetProvSignerFromChain = wintrustDLL.NewProc("WTHelperGetProvSignerFromChain")
+	procWTHelperGetProvCertFromChain   = wintrustDLL.NewProc("WTHelperGetProvCertFromChain")
 
-	crypt32DLL           = windows.NewLazySystemDLL("crypt32.dll")
-	procCryptQueryObject = crypt32DLL.NewProc("CryptQueryObject")
-
-	iphlpapiDLL              = windows.NewLazySystemDLL("iphlpapi.dll")
-	procGetExtendedTcpTable  = iphlpapiDLL.NewProc("GetExtendedTcpTable")
+	iphlpapiDLL             = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetExtendedTcpTable = iphlpapiDLL.NewProc("GetExtendedTcpTable")
 )
+
+type cryptProviderCert struct {
+	cbStruct uint32
+	pCert    *windows.CertContext
+}
+
+type mibTCP6RowOwnerPID struct {
+	LocalAddr     [16]byte
+	LocalScopeId  uint32
+	LocalPort     uint32
+	RemoteAddr    [16]byte
+	RemoteScopeId uint32
+	RemotePort    uint32
+	State         uint32
+	OwningPid     uint32
+}
 
 type winTrustFileInfo struct {
 	cbStruct      uint32
@@ -101,73 +117,96 @@ var (
 	authCodeCache    = make(map[string]authenticodeCacheEntry)
 )
 
-// VerifyBinaryIntegrity verifies filePath's SHA-256 digest and Windows Authenticode signature/thumbprint.
+// VerifyBinaryIntegrity verifies filePath's SHA-256 digest and Windows Authenticode signature/thumbprint
+// while holding the file open with FILE_SHARE_READ to prevent TOCTOU swapping.
 func VerifyBinaryIntegrity(filePath, expectedSHA256, expectedThumbprint string) error {
 	cleanPath := filepath.Clean(filePath)
 	normSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
 	normThumb := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(expectedThumbprint), ":", ""))
-	statKey := cleanPath + "|" + normSHA + "|" + normThumb
 
-	info, statErr := os.Stat(cleanPath)
-	if statErr == nil {
-		integrityCacheMu.Lock()
-		entry, ok := integrityCache[statKey]
-		integrityCacheMu.Unlock()
-		if ok && time.Now().Before(entry.expiresAt) && entry.size == info.Size() && entry.modTime.Equal(info.ModTime()) {
-			return nil
-		}
+	pathPtr, err := windows.UTF16PtrFromString(cleanPath)
+	if err != nil {
+		return err
 	}
+	hFile, err := windows.CreateFile(
+		pathPtr,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return fmt.Errorf("opening %q for integrity verification: %w", filePath, err)
+	}
+	defer func() { _ = windows.CloseHandle(hFile) }()
 
-	var actualSHA string
-	if normSHA != "" || normThumb != "" {
-		actual, err := ComputeFileSHA256(cleanPath)
-		if err != nil {
-			return fmt.Errorf("computing SHA-256 for %q: %w", filePath, err)
+	if normSHA != "" {
+		hasher := sha256.New()
+		buf := make([]byte, 64*1024)
+		for {
+			var n uint32
+			rErr := windows.ReadFile(hFile, buf, &n, nil)
+			if n > 0 {
+				hasher.Write(buf[:n])
+			}
+			if rErr != nil {
+				if errors.Is(rErr, windows.ERROR_HANDLE_EOF) {
+					break
+				}
+				return fmt.Errorf("computing SHA-256 for %q: %w", filePath, rErr)
+			}
+			if n == 0 {
+				break
+			}
 		}
-		actualSHA = strings.ToLower(actual)
-		if normSHA != "" && !strings.EqualFold(actualSHA, normSHA) {
-			return fmt.Errorf("SHA-256 mismatch for %q: got %s, want %s", filePath, actual, expectedSHA256)
+		actualSHA := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(actualSHA, normSHA) {
+			return fmt.Errorf("SHA-256 mismatch for %q: got %s, want %s", filePath, actualSHA, expectedSHA256)
 		}
+		_, _ = windows.SetFilePointer(hFile, 0, nil, windows.FILE_BEGIN)
 	}
 
 	if normThumb != "" {
-		authKey := actualSHA + "|" + normThumb
-		integrityCacheMu.Lock()
-		authEntry, ok := authCodeCache[authKey]
-		integrityCacheMu.Unlock()
-		if !ok || !time.Now().Before(authEntry.expiresAt) {
-			if err := VerifyAuthenticode(cleanPath, expectedThumbprint); err != nil {
-				return err
-			}
-			integrityCacheMu.Lock()
-			authCodeCache[authKey] = authenticodeCacheEntry{expiresAt: time.Now().Add(authenticodeCacheTTL)}
-			integrityCacheMu.Unlock()
+		if err := verifyAuthenticodeHandle(filePath, pathPtr, hFile, normThumb); err != nil {
+			return err
 		}
-	}
-
-	if statErr == nil {
-		integrityCacheMu.Lock()
-		integrityCache[statKey] = integrityStatEntry{
-			size:      info.Size(),
-			modTime:   info.ModTime(),
-			expiresAt: time.Now().Add(integrityStatCacheTTL),
-		}
-		integrityCacheMu.Unlock()
 	}
 	return nil
 }
 
-// VerifyAuthenticode validates the Authenticode signature via WinVerifyTrust and optionally checks signer thumbprint.
+// VerifyAuthenticode validates the Authenticode signature via WinVerifyTrust and checks the leaf signer thumbprint.
 func VerifyAuthenticode(filePath, expectedThumbprint string) error {
-	pathPtr, err := windows.UTF16PtrFromString(filePath)
+	cleanPath := filepath.Clean(filePath)
+	pathPtr, err := windows.UTF16PtrFromString(cleanPath)
 	if err != nil {
 		return err
 	}
+	hFile, err := windows.CreateFile(
+		pathPtr,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return fmt.Errorf("opening %q for Authenticode verification: %w", filePath, err)
+	}
+	defer func() { _ = windows.CloseHandle(hFile) }()
+	normExpected := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(expectedThumbprint), ":", ""))
+	return verifyAuthenticodeHandle(cleanPath, pathPtr, hFile, normExpected)
+}
+
+func verifyAuthenticodeHandle(filePath string, pathPtr *uint16, hFile windows.Handle, normExpected string) error {
 	fileInfo := winTrustFileInfo{
 		cbStruct:      uint32(unsafe.Sizeof(winTrustFileInfo{})),
 		pcwszFilePath: pathPtr,
+		hFile:         hFile,
 	}
-	runVerify := func(provFlags uint32) (uintptr, error) {
+	verifyWithFlags := func(provFlags uint32) (uintptr, error) {
 		data := winTrustData{
 			cbStruct:            uint32(unsafe.Sizeof(winTrustData{})),
 			dwUIChoice:          2, // WTD_UI_NONE
@@ -182,69 +221,53 @@ func VerifyAuthenticode(filePath, expectedThumbprint string) error {
 			uintptr(unsafe.Pointer(&winTrustActionGenericVerifyV2)),
 			uintptr(unsafe.Pointer(&data)),
 		)
-		data.dwStateAction = 2 // WTD_STATEACTION_CLOSE
-		_, _, _ = procWinVerifyTrust.Call(
-			0,
-			uintptr(unsafe.Pointer(&winTrustActionGenericVerifyV2)),
-			uintptr(unsafe.Pointer(&data)),
-		)
-		return ret, callErr
-	}
-
-	ret, callErr := runVerify(wtdCacheOnlyURLRetrieval)
-	if ret != 0 {
-		// Fall back once to online CRL/OCSP retrieval if the chain/CRL isn't locally cached yet.
-		ret, callErr = runVerify(0)
-	}
-	if ret != 0 {
-		return fmt.Errorf("WinVerifyTrust failed for %q: 0x%x (%v)", filePath, ret, callErr)
-	}
-
-	normExpected := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(expectedThumbprint), ":", ""))
-	if normExpected == "" {
-		return nil
-	}
-
-	// Extract embedded PKCS#7 certificate store via CryptQueryObject and verify thumbprint match.
-	var encType, contentType, formatType uint32
-	var certStore windows.Handle
-	r1, _, qErr := procCryptQueryObject.Call(
-		1, // CERT_QUERY_OBJECT_FILE
-		uintptr(unsafe.Pointer(pathPtr)),
-		1<<10, // CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED
-		1<<1,  // CERT_QUERY_FORMAT_FLAG_BINARY
-		0,
-		uintptr(unsafe.Pointer(&encType)),
-		uintptr(unsafe.Pointer(&contentType)),
-		uintptr(unsafe.Pointer(&formatType)),
-		uintptr(unsafe.Pointer(&certStore)),
-		0,
-		0,
-	)
-	if r1 == 0 || certStore == 0 {
-		return fmt.Errorf("CryptQueryObject failed for %q: %w", filePath, qErr)
-	}
-	defer func() { _ = windows.CertCloseStore(certStore, 0) }()
-
-	var prev *windows.CertContext
-	matched := false
-	for {
-		certCtx, enumErr := windows.CertEnumCertificatesInStore(certStore, prev)
-		if enumErr != nil || certCtx == nil {
-			break
+		defer func() {
+			data.dwStateAction = 2 // WTD_STATEACTION_CLOSE
+			_, _, _ = procWinVerifyTrust.Call(
+				0,
+				uintptr(unsafe.Pointer(&winTrustActionGenericVerifyV2)),
+				uintptr(unsafe.Pointer(&data)),
+			)
+		}()
+		if ret != 0 {
+			return ret, callErr
 		}
-		encoded := unsafe.Slice(certCtx.EncodedCert, certCtx.Length)
+		if normExpected == "" {
+			return 0, nil
+		}
+		provData, _, _ := procWTHelperProvDataFromStateData.Call(uintptr(data.hWVTStateData))
+		if provData == 0 {
+			return 1, fmt.Errorf("WTHelperProvDataFromStateData returned nil for %q", filePath)
+		}
+		provSigner, _, _ := procWTHelperGetProvSignerFromChain.Call(provData, 0, 0, 0)
+		if provSigner == 0 {
+			return 1, fmt.Errorf("WTHelperGetProvSignerFromChain returned nil for %q", filePath)
+		}
+		provCertPtr, _, _ := procWTHelperGetProvCertFromChain.Call(provSigner, 0)
+		if provCertPtr == 0 {
+			return 1, fmt.Errorf("WTHelperGetProvCertFromChain returned nil for %q", filePath)
+		}
+		var provCert *cryptProviderCert
+		// provCertPtr points to native memory owned by WinTrust until WTD_STATEACTION_CLOSE runs.
+		*(*uintptr)(unsafe.Pointer(&provCert)) = provCertPtr
+		if provCert == nil || provCert.pCert == nil || provCert.pCert.EncodedCert == nil || provCert.pCert.Length == 0 {
+			return 1, fmt.Errorf("missing leaf signer certificate context for %q", filePath)
+		}
+		encoded := unsafe.Slice(provCert.pCert.EncodedCert, provCert.pCert.Length)
 		sum := sha1.Sum(encoded)
 		thumb := strings.ToUpper(hex.EncodeToString(sum[:]))
-		if thumb == normExpected {
-			matched = true
-			_ = windows.CertFreeCertificateContext(certCtx)
-			break
+		if thumb != normExpected {
+			return 1, fmt.Errorf("Authenticode leaf signer thumbprint mismatch for %q: got %s, want %s", filePath, thumb, normExpected)
 		}
-		prev = certCtx
+		return 0, nil
 	}
-	if !matched {
-		return fmt.Errorf("Authenticode signer thumbprint mismatch for %q (want %s)", filePath, normExpected)
+
+	ret, callErr := verifyWithFlags(wtdCacheOnlyURLRetrieval)
+	if ret != 0 && !strings.Contains(fmt.Sprint(callErr), "thumbprint mismatch") {
+		ret, callErr = verifyWithFlags(0)
+	}
+	if ret != 0 {
+		return fmt.Errorf("Authenticode verification failed for %q: 0x%x (%v)", filePath, ret, callErr)
 	}
 	return nil
 }
@@ -583,6 +606,11 @@ func CheckRogueListenersForSession(expectedPort int, sessionActive bool, tailRem
 		if _, ownedByTR := trPIDs[row.OwningPid]; !ownedByTR {
 			return true, fmt.Sprintf("TCP port %d bound to non-loopback interface by unexpected PID %d; terminated", expectedPort, row.OwningPid), nil
 		}
+		if tailRemoteBinPath != "" {
+			if img, qErr := queryProcessImagePath(row.OwningPid); qErr != nil || !strings.EqualFold(filepath.Clean(img), filepath.Clean(tailRemoteBinPath)) {
+				return true, fmt.Sprintf("TCP port %d bound to non-loopback interface by unverified image for PID %d; terminated", expectedPort, row.OwningPid), nil
+			}
+		}
 		if !fwBlockChecked {
 			fwBlockChecked = true
 			fwBlockOK = HasInboundFirewallBlockRule(tailRemoteBinPath)
@@ -597,6 +625,43 @@ func CheckRogueListenersForSession(expectedPort int, sessionActive bool, tailRem
 		}
 		if !fwBlockOK {
 			return true, fmt.Sprintf("TCP port %d bound to non-loopback interface by tailremote.exe without an active Windows Firewall inbound block rule (re-run deploy-endpoint.ps1); terminated", expectedPort), nil
+		}
+	}
+	var size6 uint32
+	_, _, _ = procGetExtendedTcpTable.Call(0, uintptr(unsafe.Pointer(&size6)), 0, 23, 5, 0)
+	if size6 > 0 {
+		buf6 := make([]byte, size6)
+		if r6, _, _ := procGetExtendedTcpTable.Call(uintptr(unsafe.Pointer(&buf6[0])), uintptr(unsafe.Pointer(&size6)), 0, 23, 5, 0); r6 == 0 && len(buf6) >= 4 {
+			loopback6 := [16]byte{15: 1}
+			num6 := binary.LittleEndian.Uint32(buf6[:4])
+			rowSize6 := unsafe.Sizeof(mibTCP6RowOwnerPID{})
+			for i := uint32(0); i < num6; i++ {
+				off := 4 + uintptr(i)*rowSize6
+				if off+rowSize6 > uintptr(len(buf6)) {
+					break
+				}
+				row := (*mibTCP6RowOwnerPID)(unsafe.Pointer(&buf6[off]))
+				if row.State != 2 {
+					continue
+				}
+				port := uint16(row.LocalPort>>8) | uint16(row.LocalPort<<8)
+				if int(port) != expectedPort || row.LocalAddr == loopback6 {
+					continue
+				}
+				if !sessionActive {
+					return true, fmt.Sprintf("TCPv6 port %d bound to non-loopback interface without an active session; terminated", expectedPort), nil
+				}
+				if img, qErr := queryProcessImagePath(row.OwningPid); qErr != nil || (tailRemoteBinPath != "" && !strings.EqualFold(filepath.Clean(img), filepath.Clean(tailRemoteBinPath))) {
+					return true, fmt.Sprintf("TCPv6 port %d bound to non-loopback interface by unexpected PID %d; terminated", expectedPort, row.OwningPid), nil
+				}
+				if !fwBlockChecked {
+					fwBlockChecked = true
+					fwBlockOK = HasInboundFirewallBlockRule(tailRemoteBinPath)
+				}
+				if !fwBlockOK {
+					return true, fmt.Sprintf("TCPv6 port %d bound to non-loopback interface without inbound firewall block rule; terminated", expectedPort), nil
+				}
+			}
 		}
 	}
 	return false, "", nil

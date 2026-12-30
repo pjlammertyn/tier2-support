@@ -108,14 +108,22 @@ func (a *Agent) StartUACPipeServer(ctx context.Context) {
 	broker := a.getUACBroker()
 	slog.Info("UAC Secure-Desktop Named Pipe broker starting", "pipe", UACPipeName)
 
+	const fileFlagFirstPipeInstance uint32 = 0x00080000
+	firstInstance := true
+
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		accessFlags := uacPipeAccessDuplex
+		if firstInstance {
+			accessFlags |= fileFlagFirstPipeInstance
+			firstInstance = false
+		}
 
 		hPipeRaw, _, createErr := procCreateNamedPipeW.Call(
 			uintptr(unsafe.Pointer(pipeNamePtr)),
-			uintptr(uacPipeAccessDuplex),
+			uintptr(accessFlags),
 			uintptr(uacPipeTypeMessageMode),
 			uintptr(uacPipeMaxInstances),
 			uintptr(uacPipeBufferSize),
@@ -219,6 +227,23 @@ func isTrustedUACCredentialClient(hPipe windows.Handle) bool {
 		return false
 	}
 	defer func() { _ = windows.CloseHandle(hProc) }()
+
+	var tok windows.Token
+	if err := windows.OpenProcessToken(hProc, windows.TOKEN_QUERY, &tok); err != nil {
+		return false
+	}
+	defer func() { _ = tok.Close() }()
+	tu, err := tok.GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil || tu.User.Sid.String() != "S-1-5-18" {
+		return false
+	}
+	var clientSessionID uint32
+	if err := windows.ProcessIdToSessionId(pid, &clientSessionID); err != nil {
+		return false
+	}
+	if activeSess := windows.WTSGetActiveConsoleSessionId(); activeSess != 0xFFFFFFFF && clientSessionID != activeSess {
+		return false
+	}
 
 	buf := make([]uint16, windows.MAX_PATH*2)
 	size := uint32(len(buf))
@@ -493,7 +518,7 @@ func RunUACTypeWorker(r io.Reader, w io.Writer) int {
 			return writeResult(uacTypeWorkerOutput{OK: false, Code: "ERR_UAC_TYPE_FAILED", Error: err.Error()})
 		}
 		time.Sleep(20 * time.Millisecond)
-		if err := sendUnicodeText(acct); err != nil {
+		if err := sendUnicodeText(acct, hwnd); err != nil {
 			return writeResult(uacTypeWorkerOutput{OK: false, Code: "ERR_UAC_TYPE_FAILED", Error: err.Error()})
 		}
 		time.Sleep(30 * time.Millisecond)
@@ -503,7 +528,7 @@ func RunUACTypeWorker(r io.Reader, w io.Writer) int {
 		time.Sleep(45 * time.Millisecond)
 	}
 
-	if err := sendUnicodeText(in.Password); err != nil {
+	if err := sendUnicodeText(in.Password, hwnd); err != nil {
 		return writeResult(uacTypeWorkerOutput{
 			OK:    false,
 			Code:  "ERR_UAC_TYPE_FAILED",
@@ -604,7 +629,7 @@ func sendCtrlA() error {
 	return dispatchSendInput(events)
 }
 
-func sendUnicodeText(text string) error {
+func sendUnicodeText(text string, expectedHWND uintptr) error {
 	if text == "" {
 		return nil
 	}
@@ -613,6 +638,12 @@ func sendUnicodeText(text string) error {
 
 	const chunkSize = 16
 	for i := 0; i < len(u16); i += chunkSize {
+		if expectedHWND != 0 {
+			curHWND, _, _ := procGetForegroundWindow.Call()
+			if curHWND != expectedHWND {
+				return errors.New("foreground window changed during credential typing; aborted")
+			}
+		}
 		end := i + chunkSize
 		if end > len(u16) {
 			end = len(u16)

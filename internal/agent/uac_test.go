@@ -143,7 +143,7 @@ func TestIsAllowedUACForegroundPathAndFormatAccount(t *testing.T) {
 		want         bool
 	}{
 		{`C:\Windows\System32\consent.exe`, `C:\Windows`, `Winlogon`, false, false, true},
-		{`c:\windows\system32\consent.exe`, `C:\Windows`, `Default`, false, false, true},
+		{`c:\windows\system32\consent.exe`, `C:\Windows`, `Default`, false, false, false},
 		{`D:\WINNT\System32\consent.exe`, `D:\WINNT`, `Winlogon`, false, false, true},
 		{`C:\Windows\System32\CredentialUIBroker.exe`, `C:\Windows`, `Winlogon`, false, false, true},
 		{`C:\Windows\System32\CredentialUIBroker.exe`, `C:\Windows`, `Default`, false, false, false},
@@ -165,6 +165,7 @@ func TestIsAllowedUACForegroundPathAndFormatAccount(t *testing.T) {
 
 func TestHandleUACStreamSendSAS(t *testing.T) {
 	ag := NewAgent(&config.AgentConfig{}, "", "dev", &mockPlatform{})
+	ag.activeSession = &activeSessionState{id: "sess-1", mode: protocol.SessionModeAttended}
 	var sasCalls int
 	ag.uacSASHook = func() (string, error) {
 		sasCalls++
@@ -205,6 +206,7 @@ func TestHandleUACStreamSendSAS(t *testing.T) {
 
 func TestHandleUACStreamTypeDispatchAndScrubbing(t *testing.T) {
 	ag := NewAgent(&config.AgentConfig{}, "", "dev", &mockPlatform{})
+	ag.activeSession = &activeSessionState{id: "sess-1", mode: protocol.SessionModeAttended}
 	var gotMode, gotDomain, gotUser, gotPass string
 	var hookCreds *protocol.PAMCredentials
 	var returnCode string

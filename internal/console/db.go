@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -23,6 +24,9 @@ import (
 )
 
 const genesisAuditHash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// ErrMachineAlreadyEnrolled indicates an enrollment attempt collided with an existing active/pending hardware_uuid.
+var ErrMachineAlreadyEnrolled = errors.New("machine hardware_uuid is already enrolled")
 
 // Machine mirrors a managed Windows endpoint in the machines table.
 type Machine struct {
@@ -303,9 +307,10 @@ func (s *Store) migrate(ctx context.Context) error {
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 		);`,
 		`CREATE TABLE IF NOT EXISTS user_totp (
-			username TEXT PRIMARY KEY,
+			username TEXT PRIMARY KEY COLLATE NOCASE,
 			secret_b32 TEXT NOT NULL,
 			confirmed INTEGER NOT NULL DEFAULT 0,
+			last_used_step INTEGER NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 		);`,
 		`CREATE TABLE IF NOT EXISTS user_sessions (
@@ -384,6 +389,14 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.ensureColumn(ctx, "policies", "allow_unattended_user_unlock", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn(ctx, "user_totp", "last_used_step", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	// Normalize existing TOTP usernames to lowercase and prevent duplicate case variants.
+	if err := s.normalizeTOTPUsernames(ctx); err != nil {
+		return err
+	}
+	_, _ = s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_policies_group_lower ON policies(LOWER(group_name))`)
 	if _, err := s.db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS file_transfers (
 			id TEXT PRIMARY KEY,
@@ -475,9 +488,47 @@ func (s *Store) DeleteSetting(ctx context.Context, key string) error {
 	return nil
 }
 
-func computeAuditEntryHash(id int64, ts, actorID, action, machineID, metadataJSON, prevHash string) string {
-	payload := fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s", id, ts, actorID, action, machineID, metadataJSON, prevHash)
-	sum := sha256.Sum256([]byte(payload))
+func (s *Store) normalizeTOTPUsernames(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT username, secret_b32, confirmed, COALESCE(last_used_step, 0) FROM user_totp ORDER BY confirmed DESC, created_at ASC`)
+	if err != nil {
+		return err
+	}
+	type totpRow struct {
+		username     string
+		secret       string
+		confirmed    int
+		lastUsedStep int64
+	}
+	var all []totpRow
+	for rows.Next() {
+		var r totpRow
+		if err := rows.Scan(&r.username, &r.secret, &r.confirmed, &r.lastUsedStep); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		all = append(all, r)
+	}
+	_ = rows.Close()
+
+	seen := make(map[string]bool, len(all))
+	for _, r := range all {
+		lower := strings.ToLower(strings.TrimSpace(r.username))
+		if seen[lower] {
+			_, _ = s.db.ExecContext(ctx, "DELETE FROM user_totp WHERE username = ?", r.username)
+			continue
+		}
+		seen[lower] = true
+		if r.username != lower {
+			_, _ = s.db.ExecContext(ctx, "UPDATE user_totp SET username = ? WHERE username = ?", lower, r.username)
+		}
+	}
+	return nil
+}
+
+func computeAuditEntryHash(id int64, ts, actorID, actorRole, action, machineID, ticketRef, metadataJSON, prevHash string) string {
+	// Canonical JSON array prevents delimiter-collision tampering and binds actor_role + ticket_ref.
+	payload, _ := json.Marshal([]any{"v2", id, ts, actorID, actorRole, action, machineID, ticketRef, metadataJSON, prevHash})
+	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -526,7 +577,7 @@ func (s *Store) AppendAudit(ctx context.Context, actorID, actorRole, action, mac
 		return AuditLogEntry{}, fmt.Errorf("fetching audit row id: %w", err)
 	}
 
-	entryHash := computeAuditEntryHash(id, ts, actorID, action, machineID, metaJSON, prevHash)
+	entryHash := computeAuditEntryHash(id, ts, actorID, actorRole, action, machineID, ticketRef, metaJSON, prevHash)
 	if _, err := tx.ExecContext(ctx, "UPDATE audit_logs SET entry_hash = ? WHERE id = ?", entryHash, id); err != nil {
 		return AuditLogEntry{}, fmt.Errorf("updating audit entry_hash: %w", err)
 	}
@@ -555,7 +606,7 @@ func (s *Store) AppendAudit(ctx context.Context, actorID, actorRole, action, mac
 // VerifyAuditChain walks every audit_logs row and verifies prev_hash continuity and SHA-256 digests.
 func (s *Store) VerifyAuditChain(ctx context.Context) (AuditVerifyResult, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, timestamp, actor_id, actor_role, action, COALESCE(machine_id, ''), metadata_json, prev_hash, entry_hash
+		SELECT id, timestamp, actor_id, actor_role, action, COALESCE(machine_id, ''), COALESCE(ticket_ref, ''), metadata_json, prev_hash, entry_hash
 		FROM audit_logs ORDER BY id ASC`)
 	if err != nil {
 		return AuditVerifyResult{}, fmt.Errorf("querying audit_logs: %w", err)
@@ -566,15 +617,14 @@ func (s *Store) VerifyAuditChain(ctx context.Context) (AuditVerifyResult, error)
 	var count int64
 	for rows.Next() {
 		var id int64
-		var ts, actorID, actorRole, action, machineID, metaJSON, prevHash, entryHash string
-		if err := rows.Scan(&id, &ts, &actorID, &actorRole, &action, &machineID, &metaJSON, &prevHash, &entryHash); err != nil {
+		var ts, actorID, actorRole, action, machineID, ticketRef, metaJSON, prevHash, entryHash string
+		if err := rows.Scan(&id, &ts, &actorID, &actorRole, &action, &machineID, &ticketRef, &metaJSON, &prevHash, &entryHash); err != nil {
 			return AuditVerifyResult{}, fmt.Errorf("scanning audit row: %w", err)
 		}
-		_ = actorRole
 		if prevHash != expectedPrev {
 			return AuditVerifyResult{Valid: false, VerifiedRows: count, FirstBrokenID: id}, nil
 		}
-		computed := computeAuditEntryHash(id, ts, actorID, action, machineID, metaJSON, prevHash)
+		computed := computeAuditEntryHash(id, ts, actorID, actorRole, action, machineID, ticketRef, metaJSON, prevHash)
 		if entryHash != computed {
 			return AuditVerifyResult{Valid: false, VerifiedRows: count, FirstBrokenID: id}, nil
 		}
@@ -827,26 +877,18 @@ func (s *Store) ListAuditLogs(ctx context.Context, limit int, unattendedOnly boo
 	return out, nil
 }
 
-// UpsertEnrolledMachine creates or updates an enrolled machine record by hardware_uuid.
+// UpsertEnrolledMachine creates a new enrolled machine record by hardware_uuid.
+// Existing non-revoked machines are rejected with ErrMachineAlreadyEnrolled to prevent
+// certificate takeover and approval/unattended bypass via hardware_uuid collision.
 func (s *Store) UpsertEnrolledMachine(ctx context.Context, m Machine) (Machine, error) {
 	now := time.Now().UTC()
-	var existingID string
-	err := s.db.QueryRowContext(ctx, "SELECT id FROM machines WHERE hardware_uuid = ?", m.HardwareUUID).Scan(&existingID)
+	var existingID, existingStatus string
+	err := s.db.QueryRowContext(ctx, "SELECT id, approval_status FROM machines WHERE hardware_uuid = ?", m.HardwareUUID).Scan(&existingID, &existingStatus)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Machine{}, fmt.Errorf("checking existing machine: %w", err)
 	}
 	if existingID != "" {
-		m.ID = existingID
-		_, err = s.db.ExecContext(ctx, `
-			UPDATE machines
-			SET hostname = ?, lan_ip = ?, os_version = ?, cert_fingerprint = ?, last_seen_at = ?
-			WHERE id = ?`,
-			m.Hostname, m.LANIP, m.OSVersion, m.CertFingerprint, now, m.ID,
-		)
-		if err != nil {
-			return Machine{}, fmt.Errorf("updating enrolled machine: %w", err)
-		}
-		return s.GetMachine(ctx, m.ID)
+		return Machine{}, ErrMachineAlreadyEnrolled
 	}
 
 	if m.UpdateChannel == "" {
@@ -969,40 +1011,65 @@ func (s *Store) CreateEnrollmentToken(ctx context.Context) (token, tokenHash str
 	return token, tokenHash, nil
 }
 
-// ConsumeEnrollmentToken validates and marks a single-use enrollment token consumed if stored in DB.
-// Static config enrollment tokens are also accepted when DB has no matching token.
+// ConsumeEnrollmentToken atomically validates and marks a single-use enrollment token consumed if stored in DB.
+// Static config enrollment tokens are also accepted in constant time when DB has no matching token.
 func (s *Store) ConsumeEnrollmentToken(ctx context.Context, token, machineID string, staticTokens []string) (bool, error) {
 	sum := sha256.Sum256([]byte(token))
 	tokenHash := hex.EncodeToString(sum[:])
 
-	var usedAt sql.NullTime
-	err := s.db.QueryRowContext(ctx, "SELECT used_at FROM enrollment_tokens WHERE token_hash = ?", tokenHash).Scan(&usedAt)
-	if err == nil {
-		if usedAt.Valid {
-			return false, nil
-		}
-		_, err = s.db.ExecContext(ctx, "UPDATE enrollment_tokens SET used_at = ?, machine_id = ? WHERE token_hash = ?", time.Now().UTC(), machineID, tokenHash)
-		return err == nil, err
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE enrollment_tokens SET used_at = ?, machine_id = ? WHERE token_hash = ? AND used_at IS NULL",
+		time.Now().UTC(), machineID, tokenHash,
+	)
+	if err != nil {
+		return false, err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if affected, _ := res.RowsAffected(); affected == 1 {
+		return true, nil
+	}
+	// If the token exists in DB (already used), reject without falling back to static tokens.
+	var exists int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM enrollment_tokens WHERE token_hash = ?", tokenHash).Scan(&exists); err == nil {
+		return false, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 
+	matched := 0
 	for _, candidate := range staticTokens {
-		if candidate != "" && candidate == token {
-			return true, nil
+		if candidate == "" {
+			continue
+		}
+		candSum := sha256.Sum256([]byte(candidate))
+		if subtle.ConstantTimeCompare(sum[:], candSum[:]) == 1 {
+			matched = 1
 		}
 	}
-	return false, nil
+	return matched == 1, nil
 }
 
-// RunBackup executes an online SQLite VACUUM INTO snapshot, optionally encrypts with AES-256-GCM, and prunes old backups.
+// RunBackup executes an online SQLite VACUUM INTO snapshot, encrypts with AES-256-GCM when keyEnvVar is configured, and prunes old backups.
 func (s *Store) RunBackup(ctx context.Context, backupDir, keyEnvVar string, retentionDays int) (string, error) {
 	if backupDir == "" {
 		return "", fmt.Errorf("backup_dir is empty")
 	}
-	if err := os.MkdirAll(backupDir, 0o750); err != nil {
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
 		return "", fmt.Errorf("creating backup_dir: %w", err)
+	}
+
+	var key []byte
+	if keyEnvVar != "" {
+		hexKey := strings.TrimSpace(os.Getenv(keyEnvVar))
+		if hexKey == "" {
+			return "", fmt.Errorf("backup encryption key env %s is not set; refusing to write plaintext backup", keyEnvVar)
+		}
+		decoded, err := hex.DecodeString(hexKey)
+		if err != nil || len(decoded) != 32 {
+			clear(decoded)
+			return "", fmt.Errorf("invalid 32-byte hex backup key in %s", keyEnvVar)
+		}
+		key = decoded
+		defer clear(key)
 	}
 
 	stamp := time.Now().UTC().Format("20060102T150405Z")
@@ -1010,23 +1077,17 @@ func (s *Store) RunBackup(ctx context.Context, backupDir, keyEnvVar string, rete
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", plainPath); err != nil {
 		return "", fmt.Errorf("VACUUM INTO %q: %w", plainPath, err)
 	}
+	_ = os.Chmod(plainPath, 0o600)
 
 	finalPath := plainPath
-	if keyEnvVar != "" {
-		if hexKey := strings.TrimSpace(os.Getenv(keyEnvVar)); hexKey != "" {
-			key, err := hex.DecodeString(hexKey)
-			if err != nil || len(key) != 32 {
-				_ = os.Remove(plainPath)
-				return "", fmt.Errorf("invalid 32-byte hex backup key in %s", keyEnvVar)
-			}
-			encPath := plainPath + ".enc"
-			if err := encryptFileAESGCM(plainPath, encPath, key); err != nil {
-				_ = os.Remove(plainPath)
-				return "", err
-			}
+	if len(key) == 32 {
+		encPath := plainPath + ".enc"
+		if err := encryptFileAESGCM(plainPath, encPath, key); err != nil {
 			_ = os.Remove(plainPath)
-			finalPath = encPath
+			return "", err
 		}
+		_ = os.Remove(plainPath)
+		finalPath = encPath
 	}
 
 	if retentionDays > 0 {
@@ -1034,12 +1095,13 @@ func (s *Store) RunBackup(ctx context.Context, backupDir, keyEnvVar string, rete
 		entries, err := os.ReadDir(backupDir)
 		if err == nil {
 			for _, ent := range entries {
-				if ent.IsDir() {
+				name := ent.Name()
+				if ent.IsDir() || !strings.HasPrefix(name, "tier2-") || (!strings.HasSuffix(name, ".db") && !strings.HasSuffix(name, ".db.enc")) {
 					continue
 				}
 				info, err := ent.Info()
 				if err == nil && info.ModTime().Before(cutoff) {
-					_ = os.Remove(filepath.Join(backupDir, ent.Name()))
+					_ = os.Remove(filepath.Join(backupDir, name))
 				}
 			}
 		}
@@ -1073,6 +1135,7 @@ func encryptFileAESGCM(srcPath, dstPath string, key []byte) error {
 	if err != nil {
 		return fmt.Errorf("reading backup snapshot: %w", err)
 	}
+	defer clear(plaintext)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return fmt.Errorf("creating AES cipher: %w", err)

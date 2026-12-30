@@ -233,8 +233,11 @@ func ValidateLogo(data []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid image: %w", err)
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 {
-		return "", fmt.Errorf("invalid image dimensions %dx%d", cfg.Width, cfg.Height)
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 1024 || cfg.Height > 1024 {
+		return "", fmt.Errorf("invalid image dimensions %dx%d (max 1024x1024)", cfg.Width, cfg.Height)
+	}
+	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
+		return "", fmt.Errorf("invalid or corrupt %s image: %w", format, err)
 	}
 	switch strings.ToLower(format) {
 	case "png":
@@ -242,9 +245,6 @@ func ValidateLogo(data []byte) (string, error) {
 	case "jpeg":
 		return "image/jpeg", nil
 	case "webp":
-		if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
-			return "", fmt.Errorf("invalid or unsupported webp image: %w", err)
-		}
 		return "image/webp", nil
 	default:
 		return "", fmt.Errorf("unsupported logo format %q (allowed: png, jpeg, webp)", format)
@@ -401,7 +401,7 @@ func FormatInt(tmpl string, n int) string {
 		return strings.ReplaceAll(tmpl, "{n}", strconv.Itoa(n))
 	}
 	if strings.Count(tmpl, "%d") == 1 {
-		return fmt.Sprintf(tmpl, n)
+		return strings.Replace(tmpl, "%d", strconv.Itoa(n), 1)
 	}
 	return tmpl
 }
@@ -414,9 +414,10 @@ func FormatBanner(tmpl, tech, ref string) string {
 	}
 	switch strings.Count(tmpl, "%s") {
 	case 2:
-		return fmt.Sprintf(tmpl, tech, ref)
+		out := strings.Replace(tmpl, "%s", tech, 1)
+		return strings.Replace(out, "%s", ref, 1)
 	case 1:
-		return fmt.Sprintf(tmpl, tech)
+		return strings.Replace(tmpl, "%s", tech, 1)
 	default:
 		return tmpl
 	}

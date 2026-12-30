@@ -2,12 +2,14 @@ package protocol
 
 import (
 	"crypto/hmac"
+	"crypto/sha1" //nolint:gosec // RFC 5389 §15.4 mandates HMAC-SHA1 for STUN MESSAGE-INTEGRITY.
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,9 +26,11 @@ const (
 	// FrameTypeMedia wraps DTLS-SRTP or STUN datagrams between Console and Agent.
 	FrameTypeMedia byte = 0x02
 
-	stunMagicCookie   uint32 = 0x2112A442
-	stunAttrUsername  uint16 = 0x0006
-	stunMinHeaderSize        = 20
+	stunMagicCookie          uint32 = 0x2112A442
+	stunAttrUsername         uint16 = 0x0006
+	stunAttrMessageIntegrity uint16 = 0x0008
+	stunMinHeaderSize               = 20
+	stunMessageIntegrityLen         = 20
 )
 
 var (
@@ -120,6 +124,115 @@ func DecodeRegisterTimestamp(payload []byte) (time.Time, error) {
 	}
 	ns := int64(binary.BigEndian.Uint64(payload[:8]))
 	return time.Unix(0, ns).UTC(), nil
+}
+
+// EncodeMediaPayload prepends an 8-byte monotonic sequence number to a FrameTypeMedia payload.
+func EncodeMediaPayload(seq uint64, media []byte) []byte {
+	buf := make([]byte, 8+len(media))
+	binary.BigEndian.PutUint64(buf[:8], seq)
+	copy(buf[8:], media)
+	return buf
+}
+
+// DecodeMediaPayload extracts the 8-byte sequence number and inner media bytes from a FrameTypeMedia payload.
+func DecodeMediaPayload(payload []byte) (uint64, []byte, error) {
+	if len(payload) < 8 {
+		return 0, nil, fmt.Errorf("%w: media payload too short", ErrInvalidUDPFrame)
+	}
+	return binary.BigEndian.Uint64(payload[:8]), payload[8:], nil
+}
+
+// ReplayWindow implements a 64-packet sliding replay-protection window.
+type ReplayWindow struct {
+	mu          sync.Mutex
+	initialized bool
+	maxSeq      uint64
+	bitmap      uint64
+}
+
+// Accept reports whether seq has not been seen yet and lies within the 64-packet replay window.
+func (w *ReplayWindow) Accept(seq uint64) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.initialized {
+		w.initialized = true
+		w.maxSeq = seq
+		w.bitmap = 1
+		return true
+	}
+	if seq > w.maxSeq {
+		diff := seq - w.maxSeq
+		if diff >= 64 {
+			w.bitmap = 1
+		} else {
+			w.bitmap = (w.bitmap << diff) | 1
+		}
+		w.maxSeq = seq
+		return true
+	}
+	diff := w.maxSeq - seq
+	if diff >= 64 {
+		return false
+	}
+	mask := uint64(1) << diff
+	if w.bitmap&mask != 0 {
+		return false
+	}
+	w.bitmap |= mask
+	return true
+}
+
+// VerifySTUNMessageIntegrity validates an RFC 5389 §15.4 HMAC-SHA1 MESSAGE-INTEGRITY attribute
+// against the ICE password in constant time without mutating datagram.
+func VerifySTUNMessageIntegrity(datagram []byte, icePwd string) bool {
+	if icePwd == "" || len(datagram) < stunMinHeaderSize {
+		return false
+	}
+	if datagram[0]&0xC0 != 0 {
+		return false
+	}
+	if binary.BigEndian.Uint32(datagram[4:8]) != stunMagicCookie {
+		return false
+	}
+	msgLen := int(binary.BigEndian.Uint16(datagram[2:4]))
+	if stunMinHeaderSize+msgLen > len(datagram) {
+		return false
+	}
+	end := stunMinHeaderSize + msgLen
+	offset := stunMinHeaderSize
+	for offset+4 <= end {
+		attrType := binary.BigEndian.Uint16(datagram[offset : offset+2])
+		attrLen := int(binary.BigEndian.Uint16(datagram[offset+2 : offset+4]))
+		valStart := offset + 4
+		if valStart+attrLen > end {
+			return false
+		}
+		if attrType == stunAttrMessageIntegrity {
+			if attrLen != stunMessageIntegrityLen {
+				return false
+			}
+			// Per RFC 5389 §15.4, the STUN length field covers up to and including MESSAGE-INTEGRITY (24 bytes).
+			var hdr [stunMinHeaderSize]byte
+			copy(hdr[:], datagram[:stunMinHeaderSize])
+			adjustedLen := (offset - stunMinHeaderSize) + 4 + stunMessageIntegrityLen
+			binary.BigEndian.PutUint16(hdr[2:4], uint16(adjustedLen))
+
+			mac := hmac.New(sha1.New, []byte(icePwd)) //nolint:gosec // RFC 5389 §15.4 requires HMAC-SHA1.
+			mac.Write(hdr[:])
+			mac.Write(datagram[stunMinHeaderSize:offset])
+			expected := mac.Sum(nil)
+			return subtle.ConstantTimeCompare(datagram[valStart:valStart+attrLen], expected) == 1
+		}
+		padded := (attrLen + 3) &^ 3
+		if valStart+padded > end {
+			return false
+		}
+		offset = valStart + padded
+	}
+	return false
 }
 
 // ExtractSTUNUsername parses an RFC 5389 STUN packet and extracts the USERNAME attribute split on ':'.

@@ -191,12 +191,24 @@ func TestUnattendedRequestRequiresTicketOrReason(t *testing.T) {
 		t.Fatal("expected error when both ticket_ref and reason are empty")
 	}
 
+	// With RequireTicketRef=true, empty ticket_ref must be rejected even when reason is provided.
+	if _, err := um.RequestMaintenanceWindow(ctx, machine.ID, "", "After-hours BIOS update", start, end, tech); err == nil {
+		t.Fatal("expected error when RequireTicketRef=true and ticket_ref is empty")
+	}
+
 	gTicket, err := um.RequestMaintenanceWindow(ctx, machine.ID, "INC-300", "", start, end, tech)
 	if err != nil || gTicket.TicketRef != "INC-300" || gTicket.Reason != "" {
 		t.Fatalf("expected ticket-only grant, got %+v err=%v", gTicket, err)
 	}
 
-	gReason, err := um.RequestMaintenanceWindow(ctx, machine.ID, "", "After-hours BIOS update", start, end, tech)
+	// With RequireTicketRef=false, reason-only grants are allowed.
+	umOptional := NewUnattendedManager(config.UnattendedConfig{
+		MaxUserWindowHours:         24,
+		ApprovalTimeoutSeconds:     120,
+		PostSessionCooldownSeconds: 0,
+		RequireTicketRef:           false,
+	}, store, hub, relay)
+	gReason, err := umOptional.RequestMaintenanceWindow(ctx, machine.ID, "", "After-hours BIOS update", start, end, tech)
 	if err != nil || gReason.TicketRef != "" || gReason.Reason != "After-hours BIOS update" {
 		t.Fatalf("expected reason-only grant, got %+v err=%v", gReason, err)
 	}
@@ -389,7 +401,7 @@ func TestUnattendedApprovingUserGuard(t *testing.T) {
 	}{
 		{`CORP\jdoe`, "active"},
 		{`CORP\jdoe`, "locked"},
-		{"jdoe", "disconnected"},
+		{`CORP\jdoe`, "disconnected"},
 		{"", "no_user"},
 		{`CORP\other`, "no_user"},
 	}
@@ -407,6 +419,7 @@ func TestUnattendedApprovingUserGuard(t *testing.T) {
 		user  string
 		state string
 	}{
+		{"jdoe", "disconnected"},
 		{`CORP\other`, "active"},
 		{`CORP\other`, "locked"},
 		{`CORP\other`, "disconnected"},

@@ -110,7 +110,29 @@ type PAMManager struct {
 	baoTokenExp  time.Time
 	activeRefs   map[string]int
 	rotateTimers map[string]*time.Timer
+	roleMus      sync.Map
 	manualCache  map[string]*manualCacheEntry
+	sweepStarted bool
+	sweepStop    chan struct{}
+	sweepDone    chan struct{}
+}
+
+func (pm *PAMManager) lockRole(roleName string) func() {
+	actual, _ := pm.roleMus.LoadOrStore(roleName, &sync.Mutex{})
+	mu := actual.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func validateOpenBaoMount(name, val string) (string, error) {
+	cleaned := strings.Trim(strings.TrimSpace(val), "/")
+	if cleaned == "" {
+		return "", nil
+	}
+	if strings.Contains(cleaned, "..") || strings.ContainsAny(cleaned, "?#\\ \t\r\n") {
+		return "", fmt.Errorf("invalid OpenBao %s %q", name, val)
+	}
+	return cleaned, nil
 }
 
 // NewPAMManager constructs a PAMManager from Console PAM configuration.
@@ -128,9 +150,17 @@ func NewPAMManager(cfg config.PAMConfig) (*PAMManager, error) {
 		activeRefs:   make(map[string]int),
 		rotateTimers: make(map[string]*time.Timer),
 		manualCache:  make(map[string]*manualCacheEntry),
+		sweepStop:    make(chan struct{}),
+		sweepDone:    make(chan struct{}),
 	}
 
 	if cfg.Provider == config.PAMProviderOpenBao {
+		if _, err := validateOpenBaoMount("mount_path", cfg.OpenBao.MountPath); err != nil {
+			return nil, err
+		}
+		if _, err := validateOpenBaoMount("approle_mount", cfg.OpenBao.AppRoleMount); err != nil {
+			return nil, err
+		}
 		timeout := time.Duration(cfg.OpenBao.TimeoutSeconds) * time.Second
 		if timeout <= 0 {
 			timeout = 10 * time.Second
@@ -153,6 +183,9 @@ func NewPAMManager(cfg config.PAMConfig) (*PAMManager, error) {
 			Timeout: timeout,
 			Transport: &http.Transport{
 				TLSClientConfig: tlsCfg,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
 			},
 		}
 	}
@@ -371,7 +404,36 @@ func (pm *PAMManager) storeManualCache(sessionID, domain, username, password str
 		password:  buf,
 		expiresAt: time.Now().UTC().Add(ttl),
 	}
+	startSweeper := !pm.sweepStarted && !pm.closed
+	if startSweeper {
+		pm.sweepStarted = true
+	}
 	pm.mu.Unlock()
+	if startSweeper {
+		go pm.runManualCacheSweeper()
+	}
+}
+
+func (pm *PAMManager) runManualCacheSweeper() {
+	defer close(pm.sweepDone)
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-pm.sweepStop:
+			return
+		case now := <-ticker.C:
+			nowUTC := now.UTC()
+			pm.mu.Lock()
+			for id, entry := range pm.manualCache {
+				if entry == nil || !nowUTC.Before(entry.expiresAt) {
+					entry.zero()
+					delete(pm.manualCache, id)
+				}
+			}
+			pm.mu.Unlock()
+		}
+	}
 }
 
 // UnlockManual caches a technician's manually entered Tier2 admin password in memory for the configured TTL.
@@ -433,7 +495,13 @@ func (pm *PAMManager) Close() {
 		return
 	}
 	pm.mu.Lock()
+	if pm.closed {
+		pm.mu.Unlock()
+		return
+	}
 	pm.closed = true
+	close(pm.sweepStop)
+	sweepStarted := pm.sweepStarted
 	for role, tm := range pm.rotateTimers {
 		tm.Stop()
 		delete(pm.rotateTimers, role)
@@ -444,6 +512,9 @@ func (pm *PAMManager) Close() {
 	}
 	pm.baoToken = ""
 	pm.mu.Unlock()
+	if sweepStarted {
+		<-pm.sweepDone
+	}
 }
 
 func (pm *PAMManager) acquireOpenBao(ctx context.Context, in PAMAcquireInput) (*PAMLease, error) {
@@ -455,6 +526,16 @@ func (pm *PAMManager) acquireOpenBao(ctx context.Context, in PAMAcquireInput) (*
 	if err != nil {
 		return nil, err
 	}
+
+	unlockRole := pm.lockRole(roleName)
+	defer unlockRole()
+
+	pm.mu.Lock()
+	if pm.closed {
+		pm.mu.Unlock()
+		return nil, fmt.Errorf("%w: PAM manager closed", ErrPAMProviderUnavailable)
+	}
+	pm.mu.Unlock()
 
 	credUser, credPass, err := pm.fetchOpenBaoStaticCred(ctx, roleName)
 	if err != nil {
@@ -478,6 +559,10 @@ func (pm *PAMManager) acquireOpenBao(ctx context.Context, in PAMAcquireInput) (*
 	}
 
 	pm.mu.Lock()
+	if pm.closed {
+		pm.mu.Unlock()
+		return nil, fmt.Errorf("%w: PAM manager closed", ErrPAMProviderUnavailable)
+	}
 	if tm, ok := pm.rotateTimers[roleName]; ok {
 		tm.Stop()
 		delete(pm.rotateTimers, roleName)
@@ -524,14 +609,18 @@ func (pm *PAMManager) releaseOpenBaoRole(roleName string) {
 	if cooldown < 0 {
 		cooldown = 0
 	}
-	pm.rotateTimers[roleName] = time.AfterFunc(cooldown, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(cooldown, func() {
+		unlockRole := pm.lockRole(roleName)
+		defer unlockRole()
 		pm.mu.Lock()
-		if pm.closed || pm.activeRefs[roleName] > 0 {
+		if pm.rotateTimers[roleName] == timer {
 			delete(pm.rotateTimers, roleName)
+		}
+		if pm.closed || pm.activeRefs[roleName] > 0 {
 			pm.mu.Unlock()
 			return
 		}
-		delete(pm.rotateTimers, roleName)
 		pm.mu.Unlock()
 
 		timeout := time.Duration(pm.cfg.OpenBao.TimeoutSeconds) * time.Second
@@ -546,6 +635,7 @@ func (pm *PAMManager) releaseOpenBaoRole(roleName string) {
 			slog.Info("openbao role rotated after session end", "role", roleName)
 		}
 	})
+	pm.rotateTimers[roleName] = timer
 	pm.mu.Unlock()
 }
 
@@ -555,7 +645,10 @@ func (pm *PAMManager) fetchOpenBaoStaticCred(ctx context.Context, roleName strin
 		return "", "", err
 	}
 
-	mount := strings.Trim(strings.TrimSpace(pm.cfg.OpenBao.MountPath), "/")
+	mount, err := validateOpenBaoMount("mount_path", pm.cfg.OpenBao.MountPath)
+	if err != nil {
+		return "", "", err
+	}
 	if mount == "" {
 		mount = "ldap"
 	}
@@ -565,11 +658,13 @@ func (pm *PAMManager) fetchOpenBaoStaticCred(ctx context.Context, roleName strin
 	if err != nil {
 		return "", "", err
 	}
+	defer func() { clear(body) }()
 	if status == http.StatusForbidden && strings.EqualFold(pm.cfg.OpenBao.AuthMethod, "approle") {
 		tok, err = pm.ensureOpenBaoToken(ctx, true)
 		if err != nil {
 			return "", "", err
 		}
+		clear(body)
 		status, body, err = pm.doOpenBaoRequest(ctx, http.MethodGet, endpoint, tok, nil)
 		if err != nil {
 			return "", "", err
@@ -596,7 +691,10 @@ func (pm *PAMManager) rotateOpenBaoRole(ctx context.Context, roleName string) er
 	if err != nil {
 		return err
 	}
-	mount := strings.Trim(strings.TrimSpace(pm.cfg.OpenBao.MountPath), "/")
+	mount, err := validateOpenBaoMount("mount_path", pm.cfg.OpenBao.MountPath)
+	if err != nil {
+		return err
+	}
 	if mount == "" {
 		mount = "ldap"
 	}
@@ -651,7 +749,10 @@ func (pm *PAMManager) ensureOpenBaoToken(ctx context.Context, forceRefresh bool)
 		return "", fmt.Errorf("OpenBao AppRole role_id or secret_id is empty")
 	}
 
-	appMount := strings.Trim(strings.TrimSpace(pm.cfg.OpenBao.AppRoleMount), "/")
+	appMount, err := validateOpenBaoMount("approle_mount", pm.cfg.OpenBao.AppRoleMount)
+	if err != nil {
+		return "", err
+	}
 	if appMount == "" {
 		appMount = "approle"
 	}
@@ -663,11 +764,13 @@ func (pm *PAMManager) ensureOpenBaoToken(ctx context.Context, forceRefresh bool)
 	if err != nil {
 		return "", err
 	}
+	defer clear(payload)
 
 	status, body, err := pm.doOpenBaoRequest(ctx, http.MethodPost, endpoint, "", payload)
 	if err != nil {
 		return "", fmt.Errorf("OpenBao AppRole login failed: %w", err)
 	}
+	defer clear(body)
 	if status != http.StatusOK {
 		return "", fmt.Errorf("OpenBao AppRole login returned HTTP %d", status)
 	}

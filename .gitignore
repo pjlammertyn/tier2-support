@@ -78,6 +78,10 @@ pnpm-debug.log*
 *.env
 .env.*
 !.env.example
+!.env.schema
+.devdata/
+fnox.local.toml
+.fnox.local.toml
 configs/console.toml
 configs/agent.toml
 staging/
@@ -108,3 +112,4 @@ desktop.ini
 *.swp
 *.swo
 *~
+__debug_bin*

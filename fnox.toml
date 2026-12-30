@@ -1,0 +1,34 @@
+#:schema https://fnox.jdx.dev/schema.json
+# Template fnox configuration for local Tier2 Support development.
+# Service settings live in gitignored configs/console.toml and configs/agent.toml
+# (copy from configs/*.example.toml on a fresh clone). Store your personal `age`
+# recipient and encrypted secrets in gitignored `fnox.local.toml` (or uncomment
+# [providers.age] below to share team `recipients`):
+#
+# default_provider = "age"
+#
+# [providers.age]
+# type = "age"
+# recipients = ["age1..."]
+
+if_missing = "warn"
+
+[secrets]
+# Go runtime & build
+CGO_ENABLED = { default = "0", description = "Disable CGO for static pure-Go builds" }
+GOTRACEBACK = { default = "all", description = "Keep panic stack traces visible during local debugging" }
+
+# TOML config file paths (configs/*.toml are authoritative for service settings)
+TIER2_CONSOLE_CONFIG = { default = "./configs/console.toml", description = "Path to console.toml" }
+TIER2_AGENT_CONFIG = { default = "./configs/agent.toml", description = "Path to agent.toml" }
+
+# Optional Vite dev proxy target override (defaults to auto-detect from console.toml)
+TIER2_DEV_BACKEND = { if_missing = "ignore", description = "Optional Vite dev proxy backend URL override (e.g. https://127.0.0.1:8443)" }
+
+# Optional secrets (store encrypted in gitignored fnox.local.toml via `fnox set <NAME> --provider age`)
+TIER2_SESSION_SECRET = { if_missing = "ignore", description = "32-byte hex HMAC key for Console session cookies (ephemeral if unset)" }
+TIER2_BACKUP_KEY = { if_missing = "ignore", description = "32-byte hex AES-256-GCM key for online encrypted SQLite backups" }
+TIER2_AUTH_OIDC_CLIENT_SECRET = { if_missing = "ignore", description = "OIDC client secret when [auth.oidc] is enabled" }
+TIER2_AUTH_AD_BIND_PASSWORD = { if_missing = "ignore", description = "Active Directory LDAPS bind password when [auth.ad] is enabled" }
+TIER2_OPENBAO_TOKEN = { if_missing = "ignore", description = "OpenBao token when [pam.openbao] auth_method = \"token\"" }
+TIER2_OPENBAO_SECRET_ID = { if_missing = "ignore", description = "OpenBao AppRole secret_id when [pam.openbao] auth_method = \"approle\"" }

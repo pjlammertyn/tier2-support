@@ -2,54 +2,53 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Debug Console (tier2-console)",
+      "name": "Console: Serve (Dev)",
       "type": "go",
       "request": "launch",
       "mode": "debug",
       "program": "${workspaceFolder}/cmd/tier2-console",
       "cwd": "${workspaceFolder}",
-      "envFile": "${workspaceFolder}/.env"
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "dev: prepare console"
     },
     {
-      "name": "Debug Console (with embedded web/dist)",
+      "name": "Console: Serve (Embedded Web)",
       "type": "go",
       "request": "launch",
       "mode": "debug",
-      "preLaunchTask": "web: build & embed",
       "program": "${workspaceFolder}/cmd/tier2-console",
       "cwd": "${workspaceFolder}",
-      "envFile": "${workspaceFolder}/.env"
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "dev: prepare console (embedded)"
     },
     {
-      "name": "Debug Console (LAN mTLS Dev)",
+      "name": "Console: Serve (LAN mTLS Dev)",
       "type": "go",
       "request": "launch",
       "mode": "debug",
-      "preLaunchTask": "pki: init-dev",
       "program": "${workspaceFolder}/cmd/tier2-console",
       "cwd": "${workspaceFolder}",
-      "envFile": "${workspaceFolder}/.env"
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "dev: prepare console (mTLS)"
     },
     {
-      "name": "Debug Agent (tier2-agent run)",
+      "name": "Agent: Run (tier2-agent)",
       "type": "go",
       "request": "launch",
       "mode": "debug",
       "program": "${workspaceFolder}/cmd/tier2-agent",
       "cwd": "${workspaceFolder}",
+      "args": ["run"],
       "envFile": "${workspaceFolder}/.env",
-      "args": [
-        "run"
-      ]
+      "preLaunchTask": "varlock: resolve .env"
     },
     {
-      "name": "Debug Agent UI: Consent Dialog",
+      "name": "Agent UI: Consent Dialog",
       "type": "go",
       "request": "launch",
       "mode": "debug",
       "program": "${workspaceFolder}/cmd/tier2-agent",
       "cwd": "${workspaceFolder}",
-      "envFile": "${workspaceFolder}/.env",
       "args": [
         "--ui-consent",
         "--tech",
@@ -58,16 +57,17 @@
         "INC-DEBUG-1",
         "--timeout",
         "45"
-      ]
+      ],
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "varlock: resolve .env"
     },
     {
-      "name": "Debug Agent UI: Unattended Window Dialog",
+      "name": "Agent UI: Unattended Window Dialog",
       "type": "go",
       "request": "launch",
       "mode": "debug",
       "program": "${workspaceFolder}/cmd/tier2-agent",
       "cwd": "${workspaceFolder}",
-      "envFile": "${workspaceFolder}/.env",
       "args": [
         "--ui-unattended",
         "--tech",
@@ -80,16 +80,17 @@
         "24",
         "--timeout",
         "120"
-      ]
+      ],
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "varlock: resolve .env"
     },
     {
-      "name": "Debug Agent UI: Active Banner",
+      "name": "Agent UI: Active Banner",
       "type": "go",
       "request": "launch",
       "mode": "debug",
       "program": "${workspaceFolder}/cmd/tier2-agent",
       "cwd": "${workspaceFolder}",
-      "envFile": "${workspaceFolder}/.env",
       "args": [
         "--ui-banner",
         "--tech",
@@ -98,17 +99,29 @@
         "INC-DEBUG-3",
         "--mode",
         "attended"
-      ]
+      ],
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "varlock: resolve .env"
     },
     {
-      "name": "Debug Current Go Package Tests",
+      "name": "Go: Debug Current Package Tests",
       "type": "go",
       "request": "launch",
       "mode": "test",
-      "program": "${fileDirname}"
+      "program": "${fileDirname}",
+      "cwd": "${workspaceFolder}"
     },
     {
-      "name": "Debug Web Frontend (Chrome)",
+      "name": "Web: Vite Dev Server",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/web/node_modules/vite/bin/vite.js",
+      "cwd": "${workspaceFolder}/web",
+      "envFile": "${workspaceFolder}/.env",
+      "preLaunchTask": "varlock: resolve .env"
+    },
+    {
+      "name": "Web: Frontend (Chrome)",
       "type": "pwa-chrome",
       "request": "launch",
       "url": "http://localhost:5173",
@@ -116,7 +129,7 @@
       "preLaunchTask": "web: dev"
     },
     {
-      "name": "Debug Web Frontend (Chrome - HTTPS Backend)",
+      "name": "Web: Frontend (Chrome - HTTPS Backend)",
       "type": "pwa-chrome",
       "request": "launch",
       "url": "http://localhost:5173",
@@ -124,7 +137,7 @@
       "preLaunchTask": "web: dev (HTTPS)"
     },
     {
-      "name": "Debug Web Frontend (Edge)",
+      "name": "Web: Frontend (Edge)",
       "type": "pwa-msedge",
       "request": "launch",
       "url": "http://localhost:5173",
@@ -134,18 +147,26 @@
   ],
   "compounds": [
     {
-      "name": "Debug Full Stack (Console + Web UI)",
+      "name": "Full Stack (Console + Web Dev)",
       "configurations": [
-        "Debug Console (tier2-console)",
-        "Debug Web Frontend (Chrome)"
+        "Console: Serve (Dev)",
+        "Web: Vite Dev Server"
       ],
       "stopAll": true
     },
     {
-      "name": "Debug Full Stack (LAN mTLS Dev + Web UI)",
+      "name": "Full Stack (Console + Chrome)",
       "configurations": [
-        "Debug Console (LAN mTLS Dev)",
-        "Debug Web Frontend (Chrome - HTTPS Backend)"
+        "Console: Serve (Dev)",
+        "Web: Frontend (Chrome)"
+      ],
+      "stopAll": true
+    },
+    {
+      "name": "Full Stack (LAN mTLS Dev + Chrome)",
+      "configurations": [
+        "Console: Serve (LAN mTLS Dev)",
+        "Web: Frontend (Chrome - HTTPS Backend)"
       ],
       "stopAll": true
     }

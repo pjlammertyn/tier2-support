@@ -147,7 +147,10 @@ func TestGovernancePoliciesCRUDAndEnforcement(t *testing.T) {
 		t.Fatalf("UpdateMachineMetadata: %v", err)
 	}
 
-	eff := store.GetEffectivePolicy(t.Context(), "Finance")
+	eff, effErr := store.GetEffectivePolicy(t.Context(), "Finance")
+	if effErr != nil {
+		t.Fatalf("GetEffectivePolicy(Finance): %v", effErr)
+	}
 	if eff.ConsentTimeoutSeconds != 20 || eff.MaxSessionMinutes != 15 || eff.AllowUnattendedSystemFallback {
 		t.Fatalf("unexpected effective Finance policy: %+v", eff)
 	}
@@ -298,7 +301,18 @@ func TestGovernanceMetadataAndGroups(t *testing.T) {
 		t.Fatalf("UpsertEnrolledMachine: %v", err)
 	}
 
+	// Technician cannot change policy group.
 	rec := doJSONReq(t, handler, http.MethodPut, "/api/machines/"+m.ID+"/metadata", techCookie, map[string]string{
+		"group_name": "Ward A",
+		"tags":       "kiosk,critical",
+		"comments":   "Station 1",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for technician changing group_name, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Admin updates device policy group and metadata.
+	rec = doJSONReq(t, handler, http.MethodPut, "/api/machines/"+m.ID+"/metadata", adminCookie, map[string]string{
 		"group_name": "Ward A",
 		"tags":       "kiosk,critical",
 		"comments":   "Station 1",
@@ -336,8 +350,8 @@ func TestGovernanceMetadataAndGroups(t *testing.T) {
 		t.Fatalf("expected Ward A group summary with policy override, got %+v", groups)
 	}
 
-	// Rename group.
-	rec = doJSONReq(t, handler, http.MethodPost, "/api/groups/rename", techCookie, map[string]string{
+	// Rename group as admin.
+	rec = doJSONReq(t, handler, http.MethodPost, "/api/groups/rename", adminCookie, map[string]string{
 		"old_name": "Ward A",
 		"new_name": "Ward B",
 	})
@@ -348,7 +362,10 @@ func TestGovernanceMetadataAndGroups(t *testing.T) {
 	if err != nil || reloaded.GroupName != "Ward B" {
 		t.Fatalf("expected machine group renamed to Ward B, got %+v err=%v", reloaded, err)
 	}
-	eff := store.GetEffectivePolicy(t.Context(), "Ward B")
+	eff, effErr := store.GetEffectivePolicy(t.Context(), "Ward B")
+	if effErr != nil {
+		t.Fatalf("GetEffectivePolicy(Ward B): %v", effErr)
+	}
 	if eff.ConsentTimeoutSeconds != 30 || eff.MaxSessionMinutes != 30 {
 		t.Fatalf("expected group policy renamed to Ward B, got %+v", eff)
 	}

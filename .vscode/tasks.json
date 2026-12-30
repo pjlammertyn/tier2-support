@@ -2,124 +2,247 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "web: install",
+      "label": "dev: prepare data dir",
       "type": "shell",
-      "command": "npm install",
-      "options": {
-        "cwd": "${workspaceFolder}/web"
+      "command": "mkdir -p .devdata && chmod 700 .devdata",
+      "windows": {
+        "command": "$ErrorActionPreference = 'Stop'; $dir = (New-Item -ItemType Directory -Force -Path .devdata).FullName; $acl = New-Object System.Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true, $false); $allow = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544'); foreach ($s in $allow) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([System.Security.Principal.SecurityIdentifier]$s), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))) }; [System.IO.Directory]::SetAccessControl($dir, $acl); $bad = [System.IO.Directory]::GetAccessControl($dir, 'Access').GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $allow -notcontains $_.IdentityReference.Value }; if ($bad) { throw ('Disallowed ACL SIDs remain on .devdata: ' + (($bad | ForEach-Object { $_.IdentityReference.Value }) -join ', ')) }",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
       },
       "problemMatcher": []
     },
     {
+      "label": "varlock: resolve .env",
+      "type": "shell",
+      "command": "umask 077 && tmp=\".env.$$.tmp\" && varlock load --format env --compact > \"$tmp\" && mv -f \"$tmp\" .env",
+      "windows": {
+        "command": "$out = varlock load --format env --compact; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $tmp = Join-Path $PWD ('.env.' + $PID + '.tmp'); $dst = Join-Path $PWD '.env'; [System.IO.File]::WriteAllLines($tmp, $out, (New-Object System.Text.UTF8Encoding $false)); $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetAccessRuleProtection($true, $false); $sids = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User, [System.Security.Principal.SecurityIdentifier]'S-1-5-18', [System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'); foreach ($s in $sids) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($s, 'FullControl', 'None', 'None', 'Allow'))) }; [System.IO.File]::SetAccessControl($tmp, $acl); Move-Item -Force -Path $tmp -Destination $dst",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "varlock: check",
+      "type": "shell",
+      "command": "varlock load",
+      "problemMatcher": []
+    },
+    {
+      "label": "varlock: encrypt local",
+      "type": "shell",
+      "command": "varlock encrypt --file .env.local",
+      "problemMatcher": []
+    },
+    {
+      "label": "varlock: clean .env",
+      "type": "shell",
+      "command": "rm -f .env",
+      "windows": {
+        "command": "Remove-Item -Force -ErrorAction SilentlyContinue .env",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "fnox: resolve .env",
+      "type": "shell",
+      "command": "umask 077 && tmp=\".env.$$.tmp\" && fnox export --format env > \"$tmp\" && mv -f \"$tmp\" .env",
+      "windows": {
+        "command": "$out = fnox export --format env; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $tmp = Join-Path $PWD ('.env.' + $PID + '.tmp'); $dst = Join-Path $PWD '.env'; [System.IO.File]::WriteAllLines($tmp, $out, (New-Object System.Text.UTF8Encoding $false)); $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetAccessRuleProtection($true, $false); $sids = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User, [System.Security.Principal.SecurityIdentifier]'S-1-5-18', [System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'); foreach ($s in $sids) { $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($s, 'FullControl', 'None', 'None', 'Allow'))) }; [System.IO.File]::SetAccessControl($tmp, $acl); Move-Item -Force -Path $tmp -Destination $dst",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "fnox: check",
+      "type": "shell",
+      "command": "fnox check --all",
+      "problemMatcher": []
+    },
+    {
+      "label": "fnox: list",
+      "type": "shell",
+      "command": "fnox list",
+      "problemMatcher": []
+    },
+    {
+      "label": "dev: prepare console",
+      "dependsOn": ["dev: prepare data dir", "varlock: resolve .env"],
+      "dependsOrder": "sequence",
+      "problemMatcher": []
+    },
+    {
+      "label": "dev: prepare console (embedded)",
+      "dependsOn": ["dev: prepare data dir", "web: build & embed", "varlock: resolve .env"],
+      "dependsOrder": "sequence",
+      "problemMatcher": []
+    },
+    {
+      "label": "dev: prepare console (mTLS)",
+      "dependsOn": ["dev: prepare data dir", "pki: init-dev", "varlock: resolve .env"],
+      "dependsOrder": "sequence",
+      "problemMatcher": []
+    },
+    {
+      "label": "web: install",
+      "type": "shell",
+      "command": "npm --prefix web ci --ignore-scripts",
+      "problemMatcher": []
+    },
+    {
+      "label": "web: typecheck",
+      "type": "shell",
+      "command": "npm --prefix web run typecheck",
+      "group": "test",
+      "problemMatcher": ["$tsc"]
+    },
+    {
+      "label": "web: build",
+      "type": "shell",
+      "command": "npm --prefix web run build",
+      "problemMatcher": ["$tsc"]
+    },
+    {
       "label": "web: build & embed",
       "type": "shell",
-      "command": "npm run build && node -e \"const fs=require('fs'); fs.rmSync('../internal/console/web/dist',{recursive:true,force:true}); fs.cpSync('dist','../internal/console/web/dist',{recursive:true});\"",
-      "options": {
-        "cwd": "${workspaceFolder}/web"
+      "command": "npm --prefix web run build && node -e \"const fs=require('fs'); fs.rmSync('internal/console/web/dist',{recursive:true,force:true}); fs.cpSync('web/dist','internal/console/web/dist',{recursive:true});\"",
+      "windows": {
+        "command": "npm --prefix web run build; if ($LASTEXITCODE -eq 0) { node -e \"const fs=require('fs'); fs.rmSync('internal/console/web/dist',{recursive:true,force:true}); fs.cpSync('web/dist','internal/console/web/dist',{recursive:true});\" }",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
       },
-      "group": {
-        "kind": "build",
-        "isDefault": true
-      },
-      "problemMatcher": [
-        "$tsc"
-      ]
+      "group": "build",
+      "problemMatcher": ["$tsc"]
     },
     {
       "label": "web: dev",
       "type": "shell",
       "command": "npm run dev",
-      "isBackground": true,
       "options": {
         "cwd": "${workspaceFolder}/web"
       },
-      "problemMatcher": [
-        {
-          "pattern": [
-            {
-              "regexp": ".",
-              "file": 1,
-              "location": 2,
-              "message": 3
-            }
-          ],
-          "background": {
-            "activeOnStart": true,
-            "beginsPattern": "VITE v",
-            "endsPattern": "Local:\\s+https?://"
-          }
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "tier2-web",
+        "pattern": {
+          "regexp": "^$"
+        },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "VITE v",
+          "endsPattern": "Local:\\s+https?://"
         }
-      ]
+      }
     },
     {
       "label": "web: dev (HTTPS)",
       "type": "shell",
       "command": "npm run dev",
-      "isBackground": true,
       "options": {
         "cwd": "${workspaceFolder}/web",
         "env": {
           "TIER2_DEV_BACKEND": "https://127.0.0.1:8443"
         }
       },
-      "problemMatcher": [
-        {
-          "pattern": [
-            {
-              "regexp": ".",
-              "file": 1,
-              "location": 2,
-              "message": 3
-            }
-          ],
-          "background": {
-            "activeOnStart": true,
-            "beginsPattern": "VITE v",
-            "endsPattern": "Local:\\s+https?://"
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "tier2-web",
+        "pattern": {
+          "regexp": "^$"
+        },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "VITE v",
+          "endsPattern": "Local:\\s+https?://"
+        }
+      }
+    },
+    {
+      "label": "go: build all",
+      "type": "shell",
+      "dependsOn": ["web: build & embed"],
+      "command": "mkdir -p dist && CGO_ENABLED=0 go build -mod=readonly -trimpath -o dist/tier2-console ./cmd/tier2-console && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -mod=readonly -trimpath -o dist/tier2-agent.exe ./cmd/tier2-agent",
+      "windows": {
+        "command": "New-Item -ItemType Directory -Force -Path dist | Out-Null; $env:CGO_ENABLED='0'; go build -mod=readonly -trimpath -o dist/tier2-console.exe ./cmd/tier2-console; if ($LASTEXITCODE -eq 0) { $env:GOOS='windows'; $env:GOARCH='amd64'; go build -mod=readonly -trimpath -o dist/tier2-agent.exe ./cmd/tier2-agent }",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
           }
         }
-      ]
-    },
-    {
-      "label": "go: vet all",
-      "type": "shell",
-      "command": "go vet ./...",
-      "problemMatcher": [
-        "$go"
-      ]
-    },
-    {
-      "label": "go: test all",
-      "type": "shell",
-      "command": "go test -v ./...",
+      },
       "group": {
-        "kind": "test",
+        "kind": "build",
         "isDefault": true
       },
-      "problemMatcher": [
-        "$go"
-      ]
+      "problemMatcher": ["$go"]
     },
     {
       "label": "go: build console",
       "type": "shell",
-      "command": "go build -o dist/tier2-console ./cmd/tier2-console",
+      "command": "mkdir -p dist && go build -mod=readonly -trimpath -o dist/tier2-console ./cmd/tier2-console",
       "windows": {
-        "command": "go build -o dist/tier2-console.exe ./cmd/tier2-console"
+        "command": "New-Item -ItemType Directory -Force -Path dist | Out-Null; go build -mod=readonly -trimpath -o dist/tier2-console.exe ./cmd/tier2-console",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          },
+          "env": {
+            "CGO_ENABLED": "0"
+          }
+        }
       },
       "options": {
         "env": {
           "CGO_ENABLED": "0"
         }
       },
-      "problemMatcher": [
-        "$go"
-      ]
+      "group": "build",
+      "problemMatcher": ["$go"]
     },
     {
       "label": "go: build agent",
       "type": "shell",
-      "command": "go build -o dist/tier2-agent.exe ./cmd/tier2-agent",
+      "command": "mkdir -p dist && go build -mod=readonly -trimpath -o dist/tier2-agent.exe ./cmd/tier2-agent",
+      "windows": {
+        "command": "New-Item -ItemType Directory -Force -Path dist | Out-Null; go build -mod=readonly -trimpath -o dist/tier2-agent.exe ./cmd/tier2-agent",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          },
+          "env": {
+            "GOOS": "windows",
+            "GOARCH": "amd64",
+            "CGO_ENABLED": "0"
+          }
+        }
+      },
       "options": {
         "env": {
           "GOOS": "windows",
@@ -127,25 +250,103 @@
           "CGO_ENABLED": "0"
         }
       },
-      "problemMatcher": [
-        "$go"
-      ]
+      "group": "build",
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: test all",
+      "type": "shell",
+      "command": "go test -mod=readonly -count=1 ./...",
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: test race",
+      "type": "shell",
+      "command": "go test -mod=readonly -race ./...",
+      "group": "test",
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: vet",
+      "type": "shell",
+      "command": "go vet -mod=readonly ./...",
+      "options": {
+        "env": {
+          "CGO_ENABLED": "0"
+        }
+      },
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: vet windows",
+      "type": "shell",
+      "command": "go vet -mod=readonly ./...",
+      "options": {
+        "env": {
+          "GOOS": "windows",
+          "GOARCH": "amd64",
+          "CGO_ENABLED": "0"
+        }
+      },
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: check-deps",
+      "type": "shell",
+      "command": "go mod verify",
+      "problemMatcher": ["$go"]
+    },
+    {
+      "label": "go: security",
+      "type": "shell",
+      "command": "govulncheck ./... && gosec -exclude-generated ./...",
+      "windows": {
+        "command": "govulncheck ./...; if ($LASTEXITCODE -eq 0) { gosec -exclude-generated ./... }",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
+      },
+      "problemMatcher": ["$go"]
     },
     {
       "label": "tailremote: fetch",
       "type": "shell",
       "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-tailremote.ps1",
       "windows": {
-        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-tailremote.ps1"
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-tailremote.ps1",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
       },
       "problemMatcher": []
     },
     {
       "label": "pki: init-dev",
       "type": "shell",
-      "command": "go run ./cmd/tier2-console --init-dev-pki --pki-dir dist/dev-certs",
+      "command": "go run -mod=readonly ./cmd/tier2-console --init-dev-pki --pki-dir dist/dev-certs",
       "windows": {
-        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/init-dev-pki.ps1"
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/init-dev-pki.ps1",
+        "options": {
+          "shell": {
+            "executable": "powershell.exe",
+            "args": ["-NoProfile", "-Command"]
+          }
+        }
       },
       "problemMatcher": []
     }

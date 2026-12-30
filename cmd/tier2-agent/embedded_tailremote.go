@@ -60,6 +60,7 @@ func ExtractEmbeddedTailRemote(destPath, expectedSHA256, expectedThumbprint stri
 		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("installing tailremote.exe to %q: %w", cleanDest, err)
 	}
+	_ = agent.ApplyStrictAdminFileACL(cleanDest)
 
 	if err := extractEmbeddedSiblingAssets(filepath.Dir(cleanDest)); err != nil {
 		return "", fmt.Errorf("extracting tailremote sibling assets: %w", err)

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,22 +19,42 @@ import (
 	"tier2-support/internal/protocol"
 )
 
+var (
+	releaseUUIDRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	releaseDownloadRe   = regexp.MustCompile(`^/api/releases/[0-9a-fA-F-]{36}/download$`)
+)
+
 // ApplyUpdate downloads, verifies SHA-256 + Authenticode thumbprint, and atomically installs an update.
 func ApplyUpdate(ctx context.Context, httpClient *http.Client, cfg *config.AgentConfig, configPath string, cmd protocol.DeployUpdateCommand) error {
+	if cmd.Component != "tailremote" && cmd.Component != "tier2-agent" {
+		return fmt.Errorf("unknown update component %q", cmd.Component)
+	}
+	if !releaseUUIDRe.MatchString(strings.TrimSpace(cmd.ReleaseID)) {
+		return fmt.Errorf("invalid release_id %q", cmd.ReleaseID)
+	}
+	if !releaseDownloadRe.MatchString(strings.TrimSpace(cmd.DownloadPath)) {
+		return fmt.Errorf("invalid download_path %q", cmd.DownloadPath)
+	}
+	if strings.TrimSpace(cmd.SignerThumbprint) == "" {
+		return fmt.Errorf("signer_thumbprint is required for updates")
+	}
 	baseURL := strings.TrimRight(cfg.Console.BaseURL, "/")
 	if baseURL == "" {
 		return fmt.Errorf("console.base_url is not configured")
 	}
-	url := baseURL + cmd.DownloadPath
+	url := baseURL + strings.TrimSpace(cmd.DownloadPath)
 
 	stagingDir := filepath.Join(filepath.Dir(cfg.Identity.ClientCertPath), "staging")
-	if stagingDir == "." || stagingDir == "" {
-		stagingDir = os.TempDir()
+	if strings.TrimSpace(filepath.Dir(cfg.Identity.ClientCertPath)) == "." || strings.TrimSpace(cfg.Identity.ClientCertPath) == "" {
+		return fmt.Errorf("client_cert_path is not configured for safe staging directory")
 	}
 	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
 		return fmt.Errorf("creating staging dir: %w", err)
 	}
-	stagedPath := filepath.Join(stagingDir, fmt.Sprintf("%s-%s.exe.tmp", cmd.Component, cmd.ReleaseID))
+	if err := applyStrictAdminFileACL(stagingDir); err != nil {
+		return fmt.Errorf("securing staging dir ACL: %w", err)
+	}
+	stagedPath := filepath.Join(stagingDir, fmt.Sprintf("%s-%s.exe.tmp", cmd.Component, strings.TrimSpace(cmd.ReleaseID)))
 	defer func() { _ = os.Remove(stagedPath) }()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -49,7 +70,7 @@ func ApplyUpdate(ctx context.Context, httpClient *http.Client, cfg *config.Agent
 		return fmt.Errorf("update download returned HTTP %d", resp.StatusCode)
 	}
 
-	out, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	out, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("creating staged file: %w", err)
 	}
@@ -83,6 +104,7 @@ func ApplyUpdate(ctx context.Context, httpClient *http.Client, cfg *config.Agent
 			_ = os.Rename(oldDest, dest)
 			return fmt.Errorf("installing new tailremote.exe: %w", err)
 		}
+		_ = applyStrictAdminFileACL(dest)
 		_ = os.Remove(oldDest)
 		cfg.TailRemote.ExpectedSHA256 = strings.ToLower(cmd.SHA256)
 		if cmd.SignerThumbprint != "" {
@@ -107,6 +129,7 @@ func ApplyUpdate(ctx context.Context, httpClient *http.Client, cfg *config.Agent
 			_ = os.Rename(oldPath, exePath)
 			return fmt.Errorf("placing new tier2-agent.exe: %w", err)
 		}
+		_ = applyStrictAdminFileACL(exePath)
 		// Exit non-zero so Windows SCM restarts Tier2SupportAgent in 2 seconds with the new binary.
 		go func() {
 			time.Sleep(300 * time.Millisecond)

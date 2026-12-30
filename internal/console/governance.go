@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"tier2-support/internal/protocol"
 )
 
 // Policy defines CyFun session, consent, ticket, enrollment, terminal, and file transfer controls.
@@ -212,22 +216,25 @@ func (s *Store) ListGroups(ctx context.Context, hub *Hub) ([]DeviceGroupSummary,
 	policySet := make(map[string]struct{}, len(policies))
 	for _, p := range policies {
 		if p.GroupName != "" {
-			policySet[p.GroupName] = struct{}{}
+			policySet[strings.ToLower(p.GroupName)] = struct{}{}
 		}
 	}
 
 	byName := make(map[string]*DeviceGroupSummary)
 	ensure := func(name string) *DeviceGroupSummary {
-		g, ok := byName[name]
+		key := strings.ToLower(name)
+		g, ok := byName[key]
 		if !ok {
-			_, hasPol := policySet[name]
+			_, hasPol := policySet[key]
 			g = &DeviceGroupSummary{Name: name, HasPolicyOverride: hasPol}
-			byName[name] = g
+			byName[key] = g
 		}
 		return g
 	}
-	for name := range policySet {
-		ensure(name)
+	for _, p := range policies {
+		if p.GroupName != "" {
+			ensure(p.GroupName)
+		}
 	}
 	for _, m := range machines {
 		name := strings.TrimSpace(m.GroupName)
@@ -270,7 +277,7 @@ func (s *Store) ListGroups(ctx context.Context, hub *Hub) ([]DeviceGroupSummary,
 func (s *Store) RenameGroup(ctx context.Context, oldName, newName string) (int64, error) {
 	oldName = strings.TrimSpace(oldName)
 	newName = strings.TrimSpace(newName)
-	if oldName == "" || newName == "" || strings.EqualFold(oldName, "Ungrouped") {
+	if oldName == "" || newName == "" || strings.EqualFold(oldName, "Ungrouped") || strings.EqualFold(newName, "Ungrouped") || utf8.RuneCountInString(newName) > 80 {
 		return 0, fmt.Errorf("valid source and target group names are required")
 	}
 
@@ -278,15 +285,15 @@ func (s *Store) RenameGroup(ctx context.Context, oldName, newName string) (int64
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = tx.Rollback() }();
+	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx, "UPDATE machines SET group_name = ? WHERE group_name = ?", newName, oldName)
+	res, err := tx.ExecContext(ctx, "UPDATE machines SET group_name = ? WHERE LOWER(group_name) = LOWER(?)", newName, oldName)
 	if err != nil {
 		return 0, fmt.Errorf("renaming group on machines: %w", err)
 	}
 	affected, _ := res.RowsAffected()
 
-	if _, err := tx.ExecContext(ctx, "UPDATE policies SET group_name = ? WHERE group_name = ?", newName, oldName); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE policies SET group_name = ? WHERE LOWER(group_name) = LOWER(?)", newName, oldName); err != nil {
 		return 0, fmt.Errorf("renaming group on policy: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -351,35 +358,51 @@ func (s *Store) ListPolicies(ctx context.Context) ([]Policy, error) {
 	return out, nil
 }
 
-// GetGlobalPolicy returns the global fallback policy.
-func (s *Store) GetGlobalPolicy(ctx context.Context) Policy {
+// GetGlobalPolicy returns the global fallback policy, failing closed on DB errors.
+func (s *Store) GetGlobalPolicy(ctx context.Context) (Policy, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+policySelectCols+` FROM policies WHERE id = 'global'`)
 	p, err := scanPolicy(row)
-	if err != nil {
-		return defaultGlobalPolicy()
+	if errors.Is(err, sql.ErrNoRows) {
+		return defaultGlobalPolicy(), nil
 	}
-	return p
+	if err != nil {
+		return Policy{}, fmt.Errorf("reading global policy: %w", err)
+	}
+	return p, nil
 }
 
 // GetEffectivePolicy returns the policy for groupName if present, otherwise falling back to Global Default.
-func (s *Store) GetEffectivePolicy(ctx context.Context, groupName string) Policy {
-	global := s.GetGlobalPolicy(ctx)
+// Returns an error on unexpected database errors so callers fail closed.
+func (s *Store) GetEffectivePolicy(ctx context.Context, groupName string) (Policy, error) {
+	global, err := s.GetGlobalPolicy(ctx)
+	if err != nil {
+		return Policy{}, err
+	}
 	g := strings.TrimSpace(groupName)
 	if g == "" {
-		return global
+		return global, nil
 	}
 	row := s.db.QueryRowContext(ctx, `SELECT `+policySelectCols+` FROM policies WHERE LOWER(group_name) = LOWER(?) LIMIT 1`, g)
 	p, err := scanPolicy(row)
-	if err != nil {
-		return global
+	if errors.Is(err, sql.ErrNoRows) {
+		return global, nil
 	}
-	return p
+	if err != nil {
+		return Policy{}, fmt.Errorf("reading group policy %q: %w", g, err)
+	}
+	return p, nil
 }
 
 // UpsertPolicy validates and stores a global or group policy override.
 func (s *Store) UpsertPolicy(ctx context.Context, p Policy, actor string) (Policy, error) {
 	p.Name = strings.TrimSpace(p.Name)
 	p.GroupName = strings.TrimSpace(p.GroupName)
+	if utf8.RuneCountInString(p.GroupName) > 80 {
+		return Policy{}, fmt.Errorf("group_name must not exceed 80 characters")
+	}
+	if strings.EqualFold(p.GroupName, "Ungrouped") {
+		return Policy{}, fmt.Errorf("group_name %q is reserved", p.GroupName)
+	}
 	p.RequireTicketRegex = strings.TrimSpace(p.RequireTicketRegex)
 	p.FileTransferMode = strings.TrimSpace(strings.ToLower(p.FileTransferMode))
 	if p.FileTransferMode == "" {
@@ -398,8 +421,17 @@ func (s *Store) UpsertPolicy(ctx context.Context, p Policy, actor string) (Polic
 			p.Name = "Global Default"
 		}
 	} else {
-		if p.ID == "" || p.ID == "global" {
-			p.ID = "group-" + strings.ToLower(strings.ReplaceAll(p.GroupName, " ", "-"))
+		// Look up existing policy by case-insensitive group_name to avoid deterministic ID collisions
+		// (e.g. "IT Ops" vs "IT-Ops") and ignore untrusted client-supplied IDs targeting other groups.
+		var existingID string
+		err := s.db.QueryRowContext(ctx, "SELECT id FROM policies WHERE LOWER(group_name) = LOWER(?) LIMIT 1", p.GroupName).Scan(&existingID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Policy{}, fmt.Errorf("checking existing policy: %w", err)
+		}
+		if existingID != "" && existingID != "global" {
+			p.ID = existingID
+		} else {
+			p.ID = "group-" + protocol.NewUUID()
 		}
 		if p.Name == "" {
 			p.Name = p.GroupName + " Policy"
@@ -633,17 +665,30 @@ func (s *Store) ListTOTPEnrollments(ctx context.Context) ([]TOTPEnrollmentRow, e
 	return out, rows.Err()
 }
 
-// ResetUserTOTP removes a user's enrolled TOTP secret so they re-enroll on next AD login.
-func (s *Store) ResetUserTOTP(ctx context.Context, username string) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM user_totp WHERE username = ?", username)
+// ResetUserTOTP removes a user's enrolled TOTP secret and revokes their active sessions
+// so they must re-authenticate and re-enroll TOTP on next AD login.
+func (s *Store) ResetUserTOTP(ctx context.Context, username string) ([]string, error) {
+	norm := strings.ToLower(strings.TrimSpace(username))
+	res, err := s.db.ExecContext(ctx, "DELETE FROM user_totp WHERE LOWER(username) = LOWER(?)", norm)
 	if err != nil {
-		return fmt.Errorf("deleting user_totp: %w", err)
+		return nil, fmt.Errorf("deleting user_totp: %w", err)
 	}
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
-		return sql.ErrNoRows
+		return nil, sql.ErrNoRows
 	}
-	return nil
+	var revokedSessionIDs []string
+	if rows, qErr := s.db.QueryContext(ctx, "SELECT id FROM user_sessions WHERE LOWER(subject) = LOWER(?)", norm); qErr == nil {
+		for rows.Next() {
+			var sid string
+			if rows.Scan(&sid) == nil && sid != "" {
+				revokedSessionIDs = append(revokedSessionIDs, sid)
+			}
+		}
+		_ = rows.Close()
+	}
+	_, _ = s.db.ExecContext(ctx, "DELETE FROM user_sessions WHERE LOWER(subject) = LOWER(?)", norm)
+	return revokedSessionIDs, nil
 }
 
 // CountUnusedEnrollmentTokens returns how many single-use enrollment tokens remain unconsumed.

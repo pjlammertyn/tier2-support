@@ -75,12 +75,15 @@ $env:GOOS='windows'; $env:GOARCH='amd64'; $env:CGO_ENABLED='0'; go build -o dist
 The repository ships preconfigured [launch.json](file:///c:/git/tier2-support/.vscode/launch.json), [tasks.json](file:///c:/git/tier2-support/.vscode/tasks.json), and [extensions.json](file:///c:/git/tier2-support/.vscode/extensions.json).
 
 ### Recommended Extensions
-Install the workspace recommendations prompted by VS Code (Go `golang.go`, Lit `runem.lit-plugin`, TOML `tamasfe.even-better-toml`, PowerShell `ms-vscode.powershell`, YAML `redhat.vscode-yaml`, Containers `ms-azuretools.vscode-containers`).
+Install the workspace recommendations prompted by VS Code (Go `golang.go`, Lit `runem.lit-plugin`, TOML `tamasfe.even-better-toml`, Varlock `@env-spec` `varlock.env-spec-language`, PowerShell `ms-vscode.powershell`, YAML `redhat.vscode-yaml`, Markdownlint `davidanson.vscode-markdownlint`, Containers `ms-azuretools.vscode-containers`).
 
-### First-Time Local Config Setup (`.env` & TOML)
-Every VS Code Console, Agent, Agent UI, and Web Dev profile reads configuration from the gitignored workspace `.env` and the TOML files it points to:
+### First-Time Local Config Setup (`.env`, `.env.schema` / `fnox.toml` & TOML)
+Every VS Code Console, Agent, Agent UI, and Vite Dev Server profile reads configuration from the gitignored workspace `.env` and the TOML files it points to. You can create `.env` manually from [.env.example](file:///c:/git/tier2-support/.env.example) or resolve it securely via **Varlock** ([.env.schema](file:///c:/git/tier2-support/.env.schema) + gitignored `.env.local`) or **fnox** ([fnox.toml](file:///c:/git/tier2-support/fnox.toml) + gitignored `fnox.local.toml`):
 
-1. **Create `.env`:** Copy [.env.example](file:///c:/git/tier2-support/.env.example) to `.env`:
+1. **Create `.env` (or configure Varlock / fnox):**
+   - **Varlock (used by `launch.json` `preLaunchTask`s):** Put local overrides/secrets in gitignored `.env.local`, run `varlock encrypt --file .env.local` (task **`varlock: encrypt local`**), and validate with `varlock load` (task **`varlock: check`**). The **`varlock: resolve .env`** task writes `.env` atomically with restricted permissions (`0600` on Unix / restricted NTFS ACL on Windows).
+   - **fnox alternative:** Configure your `age` recipient and encrypted secrets in gitignored `fnox.local.toml`, then run **`fnox: check`** / **`fnox: resolve .env`**.
+   - **Manual fallback:** Copy [.env.example](file:///c:/git/tier2-support/.env.example) to `.env`:
    - `TIER2_CONSOLE_CONFIG=./configs/console.toml`
    - `TIER2_AGENT_CONFIG=./configs/agent.toml`
    - Optional `TIER2_DEV_BACKEND=https://127.0.0.1:8443` when running Vite (`web: dev`) against a TLS-enabled `console.toml` (defaults to `http://127.0.0.1:8443` when unset).
@@ -93,20 +96,30 @@ Every VS Code Console, Agent, Agent UI, and Web Dev profile reads configuration 
 
 Explicit CLI `--config` flags and process environment variables always take precedence over `.env` and TOML values.
 
+### VS Code Tasks (`.vscode/tasks.json`)
+- **Environment & secrets:** `dev: prepare data dir` (`0700` / restricted NTFS ACL `.devdata/`), `varlock: resolve .env`, `varlock: check`, `varlock: encrypt local`, `varlock: clean .env`, `fnox: resolve .env`, `fnox: check`, `fnox: list`.
+- **Composite prep:** `dev: prepare console`, `dev: prepare console (embedded)`, `dev: prepare console (mTLS)`.
+- **Web (`web/`):** `web: install` (`npm ci --ignore-scripts`), `web: typecheck`, `web: build`, `web: build & embed`, `web: dev`, `web: dev (HTTPS)`.
+- **Go & helpers:** `go: build all` (default build), `go: build console`, `go: build agent`, `go: test all` (default test), `go: test race`, `go: vet`, `go: vet windows`, `go: check-deps`, `go: security` (`govulncheck` + `gosec`), `tailremote: fetch`, `pki: init-dev`.
+
 ### Debug Configurations (`F5`)
-- **Debug Console (tier2-console):** Loads `${workspaceFolder}/.env` (`TIER2_CONSOLE_CONFIG`) and starts `cmd/tier2-console` using `configs/console.toml`.
-- **Debug Console (with embedded `web/dist`):** Runs `web: build & embed` first, then loads `.env` (`TIER2_CONSOLE_CONFIG`) and launches `tier2-console` serving the embedded SPA directly.
-- **Debug Console (LAN mTLS Dev):** Runs `pki: init-dev` first to generate `dist/dev-certs/`, then loads `.env` (`TIER2_CONSOLE_CONFIG`) and launches `tier2-console` with `configs/console.toml`.
-- **Debug Full Stack (Console + Web UI) / Debug Full Stack (LAN mTLS Dev + Web UI):** Compound launches pairing `tier2-console` (configured via `.env` + `console.toml`) with Vite (`http://localhost:5173`). When `TIER2_DEV_BACKEND` is unset, [vite.config.ts](file:///c:/git/tier2-support/web/vite.config.ts) automatically derives the proxy scheme (`https://` when `console.toml` configures valid TLS cert/key files, otherwise `http://`) and port from `TIER2_CONSOLE_CONFIG` in `.env`.
-- **Debug Agent (`tier2-agent run`):** Loads `.env` (`TIER2_AGENT_CONFIG`) and launches `cmd/tier2-agent run`.
-- **Debug Agent UI: Consent Dialog / Unattended Window Dialog / Active Banner:** Invokes `--ui-consent`, `--ui-unattended`, or `--ui-banner` directly to step through the native Win32 dialogs without needing Session 0 SCM. Each loads `${workspaceFolder}/.env` (`TIER2_AGENT_CONFIG`) so `[ui]` branding (`language`, `organization_name`, `logo_path`, `[ui.texts]`) is read from that `agent.toml`.
-- **Debug Current Go Package Tests:** Debugs tests in the currently open file's package (`mode: "test"`), without loading `.env` so tests stay isolated.
+- **Console: Serve (Dev):** Runs `dev: prepare console`, loads `${workspaceFolder}/.env` (`TIER2_CONSOLE_CONFIG`), and starts `cmd/tier2-console` using `configs/console.toml`.
+- **Console: Serve (Embedded Web):** Runs `dev: prepare console (embedded)` (`dev: prepare data dir` + `web: build & embed` + `varlock: resolve .env`), then launches `tier2-console` serving the embedded SPA directly.
+- **Console: Serve (LAN mTLS Dev):** Runs `dev: prepare console (mTLS)` (`dev: prepare data dir` + `pki: init-dev` + `varlock: resolve .env`), then launches `tier2-console` with `configs/console.toml`.
+- **Agent: Run (tier2-agent):** Runs `varlock: resolve .env`, loads `.env` (`TIER2_AGENT_CONFIG`), and launches `cmd/tier2-agent run`.
+- **Agent UI: Consent Dialog / Unattended Window Dialog / Active Banner:** Invokes `--ui-consent`, `--ui-unattended`, or `--ui-banner` directly to step through the native Win32 dialogs without needing Session 0 SCM. Each runs `varlock: resolve .env` and loads `${workspaceFolder}/.env` (`TIER2_AGENT_CONFIG`) so `[ui]` branding (`language`, `organization_name`, `logo_path`, `[ui.texts]`) is read from that `agent.toml`.
+- **Go: Debug Current Package Tests:** Debugs tests in the currently open file's package (`mode: "test"`), without loading `.env` so tests stay isolated.
+- **Web: Vite Dev Server / Web: Frontend (Chrome) / Web: Frontend (Chrome - HTTPS Backend) / Web: Frontend (Edge):** Launches the Vite dev server under the Node debugger or attaches Chrome/Edge against `http://localhost:5173`.
+- **Compound configs:** **Full Stack (Console + Web Dev)**, **Full Stack (Console + Chrome)**, and **Full Stack (LAN mTLS Dev + Chrome)**. When `TIER2_DEV_BACKEND` is unset, [vite.config.ts](file:///c:/git/tier2-support/web/vite.config.ts) automatically derives the proxy scheme (`https://` when `console.toml` configures valid TLS cert/key files, otherwise `http://`) and port from `TIER2_CONSOLE_CONFIG` in `.env`.
+
+### Dev Container (`.devcontainer/`)
+The repository includes a hardened rootless Go + Node Dev Container (`.devcontainer/devcontainer.json` + `.devcontainer/Containerfile`) with `--userns=keep-id`, `--security-opt=no-new-privileges:true`, `--cap-drop=ALL`, and an unprivileged `dev` user. It installs digest-pinned Go/Node toolchains, SHA-256-verified `rtk`, `gortex`, and `varlock` binaries, plus pinned Go tools (`dlv`, `gosec`, `gopls`, `staticcheck`, `govulncheck`), and forwards ports `8443` (Tier2 Console) and `5173` (Vite dev server). Host `~/.gemini` and `~/.config/varlock` (`0700`) are bind-mounted so AI config and `varlock-local-encrypt` keys persist across rebuilds.
 
 ## Testing Agent Popups & Branding (Windows)
 
 You can preview and test the native Win32 endpoint UIs locally without enrolling a machine or running Session 0 SCM:
 
-1. **Via VS Code (`F5`):** Run **`Debug Agent UI: Consent Dialog`**, **`Debug Agent UI: Unattended Window Dialog`**, or **`Debug Agent UI: Active Banner`** in [launch.json](file:///c:/git/tier2-support/.vscode/launch.json).
+1. **Via VS Code (`F5`):** Run **`Agent UI: Consent Dialog`**, **`Agent UI: Unattended Window Dialog`**, or **`Agent UI: Active Banner`** in [launch.json](file:///c:/git/tier2-support/.vscode/launch.json).
 2. **Via PowerShell (`dist\tier2-agent.exe` or `go run ./cmd/tier2-agent`):**
    ```powershell
    # Attended consent dialog (ticket reference or reason text)
@@ -126,7 +139,7 @@ You can preview and test the native Win32 endpoint UIs locally without enrolling
    ```
    - When `--config` is omitted, `--ui-*` automatically reads `[ui]` (`language`, `organization_name`, `logo_path`, `[ui.texts]`) from `TIER2_AGENT_CONFIG`, `C:\ProgramData\Tier2Support\agent.toml`, or `configs\agent.toml`, with CLI flags (`--lang`, `--org`, `--logo`) taking precedence.
    - Consent and unattended dialogs print their JSON decision (`granted`, `reason`, and adjusted timestamps) to stdout when clicked or timed out.
-3. **End-to-end with live Console sync:** Start **`Debug Full Stack (LAN mTLS Dev + Web UI)`**, connect/deploy `tier2-agent.exe`, configure logo or popup strings in `console.toml` (`[branding]`) or the Console Admin **Branding** tab (pushes `SYNC_BRANDING` live), and start an attended or unattended session.
+3. **End-to-end with live Console sync:** Start **`Full Stack (LAN mTLS Dev + Chrome)`**, connect/deploy `tier2-agent.exe`, configure logo or popup strings in `console.toml` (`[branding]`) or the Console Admin **Branding** tab (pushes `SYNC_BRANDING` live), and start an attended or unattended session.
 
 ### Logo Formats & Dimensions
 - **Allowed formats:** `PNG`, `JPEG`, and static (non-animated) `WebP`. Transparent `PNG` and `WebP` backgrounds are preserved cleanly. `SVG` and animated `WebP` are rejected.
@@ -143,7 +156,7 @@ You can preview and test the native Win32 endpoint UIs locally without enrolling
    ```powershell
    .\scripts\init-dev-pki.ps1
    ```
-2. **Start Console & allow dev firewall ports:** Launch **`Debug Console (LAN mTLS Dev)`** in VS Code (update `TIER2_SERVER_PUBLIC_UDP_IP` to your dev PC's LAN IP when testing WebRTC media), and allow inbound `TCP 8443` and `UDP 3478` on your dev PC firewall.
+2. **Start Console & allow dev firewall ports:** Launch **`Console: Serve (LAN mTLS Dev)`** in VS Code (update `TIER2_SERVER_PUBLIC_UDP_IP` to your dev PC's LAN IP when testing WebRTC media), and allow inbound `TCP 8443` and `UDP 3478` on your dev PC firewall.
 3. **Trust the dev Root CA & enable WinRM on the test endpoint (e.g. `cwict1`):**
    - On `cwict1`, ensure WinRM is enabled (`Enable-PSRemoting -Force`), and install `dist\dev-certs\ca.crt` into `Cert:\LocalMachine\Root` so `Invoke-RestMethod` trusts the dev HTTPS server certificate during enrollment.
    - If not domain-joined, add `cwict1` to `TrustedHosts` on your dev PC: `Set-Item WSMan:\localhost\Client\TrustedHosts -Value "cwict1" -Concatenate`.

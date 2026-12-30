@@ -1,16 +1,65 @@
 #include "PipeClient.h"
 
+#include <aclapi.h>
 #include <cstring>
 #include <vector>
 
 namespace {
 
+constexpr DWORD kPipeIOTimeoutMs = 3000;
+
+bool VerifyPipeServerIsLocalSystem(HANDLE hPipe) {
+    PSID ownerSid = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    DWORD rc = GetSecurityInfo(hPipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                               &ownerSid, nullptr, nullptr, nullptr, &sd);
+    if (rc != ERROR_SUCCESS || ownerSid == nullptr) {
+        if (sd) LocalFree(sd);
+        return false;
+    }
+    BYTE systemSidBuf[SECURITY_MAX_SID_SIZE] = {};
+    DWORD systemSidLen = sizeof(systemSidBuf);
+    bool match = false;
+    if (CreateWellKnownSid(WinLocalSystemSid, nullptr, systemSidBuf, &systemSidLen)) {
+        match = (EqualSid(ownerSid, systemSidBuf) != FALSE);
+    }
+    LocalFree(sd);
+    return match;
+}
+
 bool ReadExact(HANDLE hPipe, void* dst, DWORD len) {
     auto* ptr = static_cast<uint8_t*>(dst);
     DWORD total = 0;
     while (total < len) {
+        OVERLAPPED ov = {};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) return false;
         DWORD readBytes = 0;
-        if (!ReadFile(hPipe, ptr + total, len - total, &readBytes, nullptr) || readBytes == 0) {
+        BOOL ok = ReadFile(hPipe, ptr + total, len - total, &readBytes, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                DWORD waitRes = WaitForSingleObject(ov.hEvent, kPipeIOTimeoutMs);
+                if (waitRes != WAIT_OBJECT_0) {
+                    CancelIoEx(hPipe, &ov);
+                    DWORD ignored = 0;
+                    GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
+                    CloseHandle(ov.hEvent);
+                    return false;
+                }
+                if (!GetOverlappedResult(hPipe, &ov, &readBytes, FALSE)) {
+                    if (GetLastError() != ERROR_MORE_DATA) {
+                        CloseHandle(ov.hEvent);
+                        return false;
+                    }
+                }
+            } else if (err != ERROR_MORE_DATA) {
+                CloseHandle(ov.hEvent);
+                return false;
+            }
+        }
+        CloseHandle(ov.hEvent);
+        if (readBytes == 0) {
             return false;
         }
         total += readBytes;
@@ -22,8 +71,33 @@ bool WriteExact(HANDLE hPipe, const void* src, DWORD len) {
     auto* ptr = static_cast<const uint8_t*>(src);
     DWORD total = 0;
     while (total < len) {
+        OVERLAPPED ov = {};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) return false;
         DWORD written = 0;
-        if (!WriteFile(hPipe, ptr + total, len - total, &written, nullptr) || written == 0) {
+        BOOL ok = WriteFile(hPipe, ptr + total, len - total, &written, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                DWORD waitRes = WaitForSingleObject(ov.hEvent, kPipeIOTimeoutMs);
+                if (waitRes != WAIT_OBJECT_0) {
+                    CancelIoEx(hPipe, &ov);
+                    DWORD ignored = 0;
+                    GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
+                    CloseHandle(ov.hEvent);
+                    return false;
+                }
+                if (!GetOverlappedResult(hPipe, &ov, &written, FALSE)) {
+                    CloseHandle(ov.hEvent);
+                    return false;
+                }
+            } else {
+                CloseHandle(ov.hEvent);
+                return false;
+            }
+        }
+        CloseHandle(ov.hEvent);
+        if (written == 0) {
             return false;
         }
         total += written;
@@ -60,10 +134,14 @@ bool CallBroker(uint16_t op, DWORD sessionId, uint16_t& outStatus, uint32_t& out
         0,
         nullptr,
         OPEN_EXISTING,
-        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
         nullptr
     );
     if (hPipe == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    if (!VerifyPipeServerIsLocalSystem(hPipe)) {
+        CloseHandle(hPipe);
         return false;
     }
 

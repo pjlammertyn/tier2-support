@@ -628,6 +628,11 @@ export class Tier2App extends SignalWatcher(LitElement) {
           totp_code: this.adTotp,
         }),
       });
+      this.adPassword = '';
+      this.adTotp = '';
+      this.enrollmentUri = '';
+      this.totpRequired = false;
+      this.loginError = '';
       currentUser.set(ident);
       void refreshFleet();
       void refreshDashboardStats();
@@ -643,6 +648,12 @@ export class Tier2App extends SignalWatcher(LitElement) {
   }
 
   private async onLogout(): Promise<void> {
+    this.adUsername = '';
+    this.adPassword = '';
+    this.adTotp = '';
+    this.enrollmentUri = '';
+    this.totpRequired = false;
+    this.loginError = '';
     await apiFetch('/auth/logout', { method: 'POST' }).catch(() => undefined);
     wsClient.disconnect();
     currentUser.set(null);

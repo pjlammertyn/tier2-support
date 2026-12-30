@@ -305,6 +305,9 @@ func isSensitiveLogKey(key string) bool {
 		"cookie",
 		"private_key",
 		"authorization",
+		"ufrag",
+		"ice_ufrag",
+		"ice_pwd",
 	} {
 		if strings.Contains(lower, needle) {
 			return true

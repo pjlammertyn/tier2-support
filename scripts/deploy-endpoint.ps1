@@ -25,6 +25,9 @@ param(
     [string]$ExpectedSignerThumbprint,# Authenticode certificate thumbprint for tailremote.exe
 
     [Parameter(Mandatory = $false)]
+    [string]$ExpectedTailRemoteSha256 = "",
+
+    [Parameter(Mandatory = $false)]
     [string]$AgentBinarySource = "",
 
     [Parameter(Mandatory = $false)]
@@ -64,13 +67,26 @@ $CaCertDest       = Join-Path $DataDir "ca.crt"
 $ClientCertDest   = Join-Path $DataDir "agent.crt"
 $ClientKeyDest    = Join-Path $DataDir "agent.key"
 
+if (-not ($ConsoleBaseUrl -match '^https://')) {
+    throw "ConsoleBaseUrl must use https:// (got '$ConsoleBaseUrl')."
+}
+
+function Escape-TomlString {
+    param([string]$Value)
+    return $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '').Replace("`n", '')
+}
+
 function Set-StrictAdminAcl {
     param([string]$Path)
-    $acl = Get-Acl -Path $Path
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to set ACL on reparse point: $Path"
+    }
+    $acl = Get-Acl -LiteralPath $Path
     $acl.SetAccessRuleProtection($true, $false) # Disable inheritance, remove inherited rules
     $acl.Access | ForEach-Object { [void]$acl.RemoveAccessRule($_) }
 
-    if (Test-Path -Path $Path -PathType Container) {
+    if ($item.PSIsContainer) {
         $inheritFlags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
     } else {
         $inheritFlags = [System.Security.AccessControl.InheritanceFlags]::None
@@ -86,18 +102,21 @@ function Set-StrictAdminAcl {
     $systemRule = New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, $rights, $inheritFlags, $propFlags, $allow)
     $adminRule  = New-Object System.Security.AccessControl.FileSystemAccessRule($adminsSid, $rights, $inheritFlags, $propFlags, $allow)
 
+    $acl.SetOwner($adminsSid)
     $acl.AddAccessRule($systemRule)
     $acl.AddAccessRule($adminRule)
-    Set-Acl -Path $Path -AclObject $acl
+    Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
 Write-Host "[1/7] Preparing Tier2Support directories and hardening ACLs..." -ForegroundColor Cyan
-foreach ($dir in @($InstallDir, $TailRemoteDir, $DataDir, (Join-Path $DataDir "staging"))) {
+$StagingDir = Join-Path $DataDir "staging"
+foreach ($dir in @($InstallDir, $TailRemoteDir, $DataDir, $StagingDir)) {
     if (-not (Test-Path $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
 }
 Set-StrictAdminAcl -Path $DataDir
+Set-StrictAdminAcl -Path $StagingDir
 
 function Stop-Tier2Processes {
     $prevErrAction = $ErrorActionPreference
@@ -194,7 +213,11 @@ for ($attempt = 1; $attempt -le 6; $attempt++) {
 Copy-Item -Path $RootCaCertSource -Destination $CaCertDest -Force
 
 Write-Host "[3/7] Extracting and verifying embedded tailremote.exe..." -ForegroundColor Cyan
-& $AgentExePath extract-tailremote --dest $TailRemoteExe --thumbprint $ExpectedSignerThumbprint
+$extractArgs = @("extract-tailremote", "--dest", $TailRemoteExe, "--thumbprint", $ExpectedSignerThumbprint)
+if ($ExpectedTailRemoteSha256) {
+    $extractArgs += @("--sha256", $ExpectedTailRemoteSha256.Trim().ToLower())
+}
+& $AgentExePath @extractArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to extract embedded tailremote.exe (exit code $LASTEXITCODE)."
 }
@@ -280,10 +303,10 @@ $HardwareUuid = (Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID
 $Hostname     = $env:COMPUTERNAME
 $OsVersion    = (Get-CimInstance -ClassName Win32_OperatingSystem).Caption
 
-# Generate ECDSA P-256 keypair + CSR and enroll via tier2-agent.exe (TLS 1.3 + custom ca.crt)
-$enrollOut = @(& $AgentExePath enroll `
+# Generate ECDSA P-256 keypair + CSR and enroll via tier2-agent.exe (TLS 1.3 + custom ca.crt, token over stdin)
+$enrollOut = @($EnrollmentToken | & $AgentExePath enroll `
     --base-url $ConsoleBaseUrl `
-    --token $EnrollmentToken `
+    --token-stdin `
     --ca-cert $CaCertDest `
     --cert-out $ClientCertDest `
     --key-out $ClientKeyDest `
@@ -294,8 +317,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "tier2-agent enroll failed (exit code $LASTEXITCODE)."
 }
 $MachineId = ($enrollOut | Select-Object -Last 1).ToString().Trim()
-if (-not $MachineId) {
-    throw "tier2-agent enroll returned an empty machine_id."
+if (-not ($MachineId -match '^[0-9a-fA-F-]{36}$')) {
+    throw "tier2-agent enroll returned an invalid machine_id: '$MachineId'."
 }
 
 Set-StrictAdminAcl -Path $DataDir
@@ -306,20 +329,20 @@ $ConsoleBaseUrlTrimmed = $ConsoleBaseUrl.TrimEnd('/')
 $ConsoleWsUrl = ($ConsoleBaseUrlTrimmed -replace "^https://", "wss://") + "/ws/agent"
 $configToml = @"
 [console]
-base_url = "$ConsoleBaseUrlTrimmed"
-ws_url = "$ConsoleWsUrl"
-udp_relay = "$ConsoleUdpRelay"
+base_url = "$(Escape-TomlString $ConsoleBaseUrlTrimmed)"
+ws_url = "$(Escape-TomlString $ConsoleWsUrl)"
+udp_relay = "$(Escape-TomlString $ConsoleUdpRelay)"
 
 [identity]
-machine_id = "$MachineId"
-client_cert_path = "$($ClientCertDest.Replace('\', '\\'))"
-client_key_path = "$($ClientKeyDest.Replace('\', '\\'))"
-ca_cert_path = "$($CaCertDest.Replace('\', '\\'))"
+machine_id = "$(Escape-TomlString $MachineId)"
+client_cert_path = "$(Escape-TomlString $ClientCertDest)"
+client_key_path = "$(Escape-TomlString $ClientKeyDest)"
+ca_cert_path = "$(Escape-TomlString $CaCertDest)"
 
 [tailremote]
-bin_path = "$($TailRemoteExe.Replace('\', '\\'))"
-expected_sha256 = "$TailRemoteSha256"
-expected_signer_thumbprint = "$($ExpectedSignerThumbprint.Replace(':', '').ToUpper())"
+bin_path = "$(Escape-TomlString $TailRemoteExe)"
+expected_sha256 = "$(Escape-TomlString $TailRemoteSha256)"
+expected_signer_thumbprint = "$(Escape-TomlString ($ExpectedSignerThumbprint.Replace(':', '').ToUpper()))"
 extract_embedded_if_missing = true
 
 [policy]

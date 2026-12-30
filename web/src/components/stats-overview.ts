@@ -1,5 +1,5 @@
 import { SignalWatcher } from '@lit-labs/signals';
-import { css, html, LitElement, nothing } from 'lit';
+import { css, html, LitElement, nothing, svg } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import {
   activeView,
@@ -363,7 +363,7 @@ export class StatsOverview extends SignalWatcher(LitElement) {
       <svg class="bar-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="Sessions per day">
         ${yTicks.map((tv) => {
           const y = padT + innerH - (tv / maxVal) * innerH;
-          return html`
+          return svg`
             <line x1=${padL} y1=${y} x2=${w - padR} y2=${y} stroke="var(--border-color)" stroke-dasharray="3 3" />
             <text x=${padL - 6} y=${y + 4} text-anchor="end" font-size="10" fill="var(--text-muted)">${tv}</text>
           `;
@@ -376,17 +376,17 @@ export class StatsOverview extends SignalWatcher(LitElement) {
           const yAtt = padT + innerH - attH;
           const yUnatt = yAtt - unattH;
           const showLabel = idx === 0 || idx === daily.length - 1 || idx % labelEvery === 0;
-          return html`
+          return svg`
             <g>
               <title>${d.date}: ${d.total} total (${d.attended} attended, ${d.unattended} unattended)</title>
               ${d.attended > 0
-                ? html`<rect x=${x} y=${yAtt} width=${barW} height=${attH} rx="2" fill="#3b82f6" />`
+                ? svg`<rect x=${x} y=${yAtt} width=${barW} height=${attH} rx="2" fill="#3b82f6" />`
                 : nothing}
               ${d.unattended > 0
-                ? html`<rect x=${x} y=${yUnatt} width=${barW} height=${unattH} rx="2" fill="#f97316" />`
+                ? svg`<rect x=${x} y=${yUnatt} width=${barW} height=${unattH} rx="2" fill="#f97316" />`
                 : nothing}
               ${showLabel
-                ? html`<text x=${x + barW / 2} y=${h - 8} text-anchor="middle" font-size="10" fill="var(--text-muted)">
+                ? svg`<text x=${x + barW / 2} y=${h - 8} text-anchor="middle" font-size="10" fill="var(--text-muted)">
                     ${shortDayLabel(d.date)}
                   </text>`
                 : nothing}
@@ -415,7 +415,7 @@ export class StatsOverview extends SignalWatcher(LitElement) {
               const segOffset = offset;
               offset += dash;
               const color = DONUT_COLORS[idx % DONUT_COLORS.length];
-              return html`
+              return svg`
                 <circle
                   cx=${size / 2}
                   cy=${size / 2}

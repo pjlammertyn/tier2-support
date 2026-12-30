@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,6 +28,8 @@ func main() {
 	devAuth := flag.Bool("dev-auth", false, "DEVELOPMENT ONLY: skip login by authenticating requests as a synthetic dev user")
 	devAuthUser := flag.String("dev-auth-user", "dev.admin@local", "Subject/username used with --dev-auth")
 	devAuthRole := flag.String("dev-auth-role", console.RoleAdmin, "RBAC role used with --dev-auth (admin, technician, auditor)")
+	allowRemoteDevAuth := flag.Bool("allow-remote-dev-auth", false, "DEVELOPMENT ONLY: allow --dev-auth on non-loopback listen_https")
+	insecureHTTP := flag.Bool("insecure-http", false, "DEVELOPMENT ONLY: allow plaintext HTTP when TLS cert/key files are missing")
 	verbose := flag.Bool("verbose", false, "Enable verbose debug logging (overrides [logging].verbose)")
 	flag.Parse()
 
@@ -124,7 +127,7 @@ func main() {
 		logger.Error("failed initializing session manager", "error", err)
 		os.Exit(1)
 	}
-	if err := configureDevAuth(sessions, hub, logger, cfg.Auth.DevBypass, explicitFlags, *devAuth, *devAuthUser, *devAuthRole); err != nil {
+	if err := configureDevAuth(sessions, hub, logger, cfg.Server.ListenHTTPS, *allowRemoteDevAuth, cfg.Auth.DevBypass, explicitFlags, *devAuth, *devAuthUser, *devAuthRole); err != nil {
 		logger.Error("failed configuring [auth.dev_bypass] / --dev-auth", "error", err)
 		os.Exit(1)
 	}
@@ -145,6 +148,7 @@ func main() {
 		logger.Error("failed initializing console server", "error", err)
 		os.Exit(1)
 	}
+	defer srv.Close()
 
 	udpAddr, err := relay.StartUDPServer(ctx, cfg.Server.ListenUDP)
 	if err != nil {
@@ -153,7 +157,7 @@ func main() {
 	}
 	logger.Info("UDP 3478 relay listening", "addr", udpAddr.String())
 
-	tlsCfg, err := buildServerTLSConfig(cfg)
+	tlsCfg, err := buildServerTLSConfig(cfg, *insecureHTTP)
 	if err != nil {
 		logger.Error("failed configuring TLS", "error", err)
 		os.Exit(1)
@@ -164,6 +168,7 @@ func main() {
 		Handler:           srv.Handler(),
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -188,11 +193,17 @@ func main() {
 	_ = httpServer.Shutdown(shCtx)
 }
 
-func buildServerTLSConfig(cfg *config.ConsoleConfig) (*tls.Config, error) {
+func buildServerTLSConfig(cfg *config.ConsoleConfig, allowInsecureHTTP bool) (*tls.Config, error) {
 	if cfg.Server.TLSCertPath == "" || cfg.Server.TLSKeyPath == "" {
+		if !allowInsecureHTTP {
+			return nil, errors.New("TLS cert/key paths are empty; pass --insecure-http only for local development")
+		}
 		return nil, nil
 	}
 	if _, err := os.Stat(cfg.Server.TLSCertPath); os.IsNotExist(err) {
+		if !allowInsecureHTTP {
+			return nil, errors.New("configured TLS certificate file does not exist; pass --insecure-http only for local development")
+		}
 		return nil, nil
 	}
 	cert, err := tls.LoadX509KeyPair(cfg.Server.TLSCertPath, cfg.Server.TLSKeyPath)
@@ -204,22 +215,39 @@ func buildServerTLSConfig(cfg *config.ConsoleConfig) (*tls.Config, error) {
 		Certificates: []tls.Certificate{cert},
 	}
 	if cfg.Server.AgentCACertPath != "" {
-		if caPEM, err := os.ReadFile(cfg.Server.AgentCACertPath); err == nil {
-			pool := x509.NewCertPool()
-			if pool.AppendCertsFromPEM(caPEM) {
-				tlsCfg.ClientCAs = pool
-				// Allows browsers on TCP 443 without client certs while verifying agent mTLS certs on /ws/agent and /api/releases/*/binary.
-				tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
-			}
+		caPEM, err := os.ReadFile(cfg.Server.AgentCACertPath)
+		if err != nil {
+			return nil, errors.New("failed reading configured agent_ca_cert_path")
 		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, errors.New("failed parsing PEM certificates from agent_ca_cert_path")
+		}
+		tlsCfg.ClientCAs = pool
+		// Allows browsers on TCP 443 without client certs while verifying agent mTLS certs on /ws/agent and /api/releases/*/binary.
+		tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
 	}
 	return tlsCfg, nil
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		host = strings.TrimSpace(addr)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func configureDevAuth(
 	sessions *console.SessionManager,
 	hub *console.Hub,
 	logger *slog.Logger,
+	listenAddr string,
+	allowRemote bool,
 	devCfg config.DevBypassConfig,
 	explicitFlags map[string]bool,
 	flagEnabled bool,
@@ -236,6 +264,9 @@ func configureDevAuth(
 	}
 	if !devCfg.Enabled {
 		return nil
+	}
+	if !allowRemote && !isLoopbackListenAddr(listenAddr) {
+		return errors.New("refusing to enable dev_bypass on non-loopback listen_https; bind to 127.0.0.1 or pass --allow-remote-dev-auth")
 	}
 	role, err := devCfg.PrimaryRole()
 	if err != nil {

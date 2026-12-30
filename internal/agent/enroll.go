@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,7 @@ type EnrollOptions struct {
 	Hostname     string
 	OSVersion    string
 	LANIP        string
+	AllowHTTP    bool
 	dialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
@@ -151,9 +153,11 @@ func EnrollEndpoint(ctx context.Context, opts EnrollOptions) (*EnrollResult, err
 	if err := writeFileAtomic(opts.KeyOutPath, keyPEM, 0o600); err != nil {
 		return nil, fmt.Errorf("writing private key: %w", err)
 	}
+	_ = applyStrictAdminFileACL(opts.KeyOutPath)
 	if err := writeFileAtomic(opts.CertOutPath, []byte(decoded.ClientCertPEM), 0o644); err != nil {
 		return nil, fmt.Errorf("writing client certificate: %w", err)
 	}
+	_ = applyStrictAdminFileACL(opts.CertOutPath)
 
 	return &EnrollResult{
 		MachineID:   decoded.MachineID,
@@ -187,9 +191,18 @@ func validateEnrollOptions(opts *EnrollOptions) error {
 		return errors.New("hardware-uuid is required")
 	case opts.Hostname == "":
 		return errors.New("hostname is required")
-	default:
-		return nil
 	}
+	u, err := url.Parse(opts.BaseURL)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid base-url %q", opts.BaseURL)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		host := strings.ToLower(u.Hostname())
+		if !opts.AllowHTTP || !strings.EqualFold(u.Scheme, "http") || (host != "localhost" && host != "127.0.0.1" && host != "::1") {
+			return fmt.Errorf("base-url must use https:// (got %q)", opts.BaseURL)
+		}
+	}
+	return nil
 }
 
 func writeFileAtomic(destPath string, data []byte, perm os.FileMode) error {

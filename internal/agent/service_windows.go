@@ -104,6 +104,15 @@ func monitorPostUpdateRollback(ctx context.Context, a *Agent) {
 			}
 		case <-deadline.C:
 			if !a.IsHealthy() {
+				thumb := ""
+				if a != nil && a.cfg != nil {
+					thumb = a.cfg.TailRemote.ExpectedSignerThumbprint
+				}
+				if thumb != "" {
+					if vErr := VerifyAuthenticode(oldPath, thumb); vErr != nil {
+						return
+					}
+				}
 				failedPath := exePath + ".failed"
 				_ = os.Remove(failedPath)
 				if err := os.Rename(exePath, failedPath); err == nil {

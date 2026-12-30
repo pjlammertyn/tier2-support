@@ -12,7 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -199,10 +199,11 @@ func resolveShellBinary(shell string, useConPTY bool) (exe string, args []string
 		}
 		return comSpec, nil
 	}
-	psPath, err := exec.LookPath("powershell.exe")
-	if err != nil {
-		psPath = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
 	}
+	psPath := filepath.Clean(filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
 	if useConPTY {
 		return psPath, []string{"-NoLogo", "-NoProfile"}
 	}

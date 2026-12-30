@@ -336,13 +336,32 @@ func TestAdminMintAndSingleUseEnrollmentToken(t *testing.T) {
 		t.Fatalf("expected 201 Created on first use of minted token, got %d: %s", rec1.Code, rec1.Body.String())
 	}
 
-	// Replay the same single-use token -> 403 Forbidden.
+	// Duplicate hardware_uuid must be rejected with 409 Conflict.
 	req2 := httptest.NewRequest(http.MethodPost, "/api/enroll", bytes.NewReader(enrollBody))
 	req2.Header.Set("X-Enrollment-Key", tok)
 	rec2 := httptest.NewRecorder()
 	handler.ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden on token replay, got %d: %s", rec2.Code, rec2.Body.String())
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on duplicate hardware_uuid, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Replay the same single-use token with a fresh hardware_uuid -> 403 Forbidden.
+	agKey2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csrDER2, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "CWICT2"},
+	}, agKey2)
+	csrPEM2 := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER2})
+	enrollBody2, _ := json.Marshal(enrollRequest{
+		HardwareUUID: "uuid-cwict2",
+		Hostname:     "CWICT2",
+		CSRPEM:       string(csrPEM2),
+	})
+	req3 := httptest.NewRequest(http.MethodPost, "/api/enroll", bytes.NewReader(enrollBody2))
+	req3.Header.Set("X-Enrollment-Key", tok)
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on token replay, got %d: %s", rec3.Code, rec3.Body.String())
 	}
 }
 

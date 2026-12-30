@@ -13,8 +13,8 @@ export class DeploymentView extends SignalWatcher(LitElement) {
   @state() private loading = false;
   @state() private minting = false;
   @state() private mintedToken = '';
-  @state() private targetHost = 'cwict1.azo.lan';
-  @state() private adminUser = 'azo\\pieterjan';
+  @state() private targetHost = 'endpoint.example.com';
+  @state() private adminUser = 'DOMAIN\\admin';
 
   static styles = css`
     :host {
@@ -180,9 +180,10 @@ export class DeploymentView extends SignalWatcher(LitElement) {
 
   render() {
     const info = deploymentInfo.get();
+    const psQuote = (val: string) => `'${val.replace(/'/g, "''")}'`;
     const tokenPlaceholder = this.mintedToken || '<SINGLE_USE_ENROLLMENT_TOKEN>';
     const cmdText = info
-      ? `.\\scripts\\deploy-endpoint-remotely.ps1 \`\n    -ComputerName "${this.targetHost || 'ENDPOINT.azo.lan'}" \`\n    -UserName "${this.adminUser || 'DOMAIN\\admin'}" \`\n    -ConsoleBaseUrl "${info.console_base_url}" \`\n    -ConsoleUdpRelay "${info.console_udp_relay}" \`\n    -EnrollmentToken "${tokenPlaceholder}" \`\n    -RootCaCertSource ".\\tier2-agent-ca.crt" \`\n    -BuildAgent`
+      ? `$env:TIER2_ENROLLMENT_TOKEN = ${psQuote(tokenPlaceholder)}\n.\\scripts\\deploy-endpoint-remotely.ps1 \`\n    -ComputerName ${psQuote(this.targetHost || 'endpoint.example.com')} \`\n    -UserName ${psQuote(this.adminUser || 'DOMAIN\\admin')} \`\n    -ConsoleBaseUrl ${psQuote(info.console_base_url)} \`\n    -ConsoleUdpRelay ${psQuote(info.console_udp_relay)} \`\n    -RootCaCertSource '.\\tier2-agent-ca.crt' \`\n    -BuildAgent\nRemove-Item Env:TIER2_ENROLLMENT_TOKEN`
       : '';
 
     return html`

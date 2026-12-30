@@ -131,6 +131,7 @@ func SaveAgentConfig(path string, cfg *AgentConfig) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("replacing agent config %q: %w", cleanPath, err)
 	}
+	_ = applyStrictAdminConfigACL(cleanPath)
 	return nil
 }
 

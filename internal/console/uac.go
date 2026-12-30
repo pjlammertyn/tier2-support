@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -181,8 +182,17 @@ func (s *Server) handleInjectMachineUAC(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if !pol.AllowElevatedTerminal {
-		writeJSONError(w, http.StatusForbidden, "ERR_UAC_INJECTION_DISABLED", "elevated admin access is disabled by policy")
+	if !pol.AllowElevatedTerminal || !pol.AllowRemoteUACControl {
+		writeJSONError(w, http.StatusForbidden, "ERR_UAC_INJECTION_DISABLED", "remote UAC credential injection is disabled by policy")
+		return
+	}
+	hasSess, sessErr := s.hasConnectedSupportSessionForOperator(r.Context(), m.ID, id.Subject)
+	if sessErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed checking active support session")
+		return
+	}
+	if !hasSess {
+		writeJSONError(w, http.StatusConflict, protocol.ErrCodeActiveSupportSessionRequired, "an active connected support session owned by you is required before injecting UAC credentials")
 		return
 	}
 	var justOK bool
@@ -191,23 +201,14 @@ func (s *Server) handleInjectMachineUAC(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Enforce step-up TOTP verification if the operator has a confirmed TOTP enrollment.
-	var secret string
-	var confirmed int
-	totpErr := s.store.db.QueryRowContext(r.Context(), "SELECT secret_b32, confirmed FROM user_totp WHERE username = ?", id.Subject).Scan(&secret, &confirmed)
-	if totpErr == nil && confirmed != 0 {
-		code := strings.TrimSpace(req.TOTPCode)
-		if code == "" {
-			writeJSONError(w, http.StatusForbidden, "ERR_STEPUP_TOTP_REQUIRED", "step-up TOTP verification code is required for UAC credential injection")
-			return
-		}
-		if !VerifyTOTPCode(secret, code, time.Now().UTC()) {
+	if status, code, msg, ok := s.verifyStepUpTOTP(r.Context(), id, req.TOTPCode); !ok {
+		if code == "ERR_INVALID_TOTP" {
 			_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "UAC_STEPUP_FAILED", m.ID, req.TicketRef, map[string]string{
 				"hostname": m.Hostname,
 			})
-			writeJSONError(w, http.StatusForbidden, "ERR_INVALID_TOTP", "invalid TOTP step-up verification code")
-			return
 		}
+		writeJSONError(w, status, code, msg)
+		return
 	}
 
 	ttlSecs := req.TTLSeconds
@@ -221,7 +222,7 @@ func (s *Server) handleInjectMachineUAC(w http.ResponseWriter, r *http.Request) 
 		ttlSecs = 60
 	}
 
-	lease, ok := s.acquireFilePAM(w, r, id, req.PAMDomain, req.PAMUsername, req.PAMPassword)
+	lease, ok := s.acquireAdminPAM(w, r, id, req.PAMDomain, req.PAMUsername, req.PAMPassword)
 	if !ok {
 		return
 	}
@@ -240,7 +241,8 @@ func (s *Server) handleInjectMachineUAC(w http.ResponseWriter, r *http.Request) 
 			credsCopy.Password = ""
 		}
 		lease.Release()
-		writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", fmt.Sprintf("failed opening agent UAC stream: %v", err))
+		slog.Warn("failed opening agent UAC stream", "machine_id", machineID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", "failed opening endpoint UAC stream")
 		return
 	}
 	defer func() { _ = stream.Close() }()
@@ -257,7 +259,8 @@ func (s *Server) handleInjectMachineUAC(w http.ResponseWriter, r *http.Request) 
 	}
 	if err != nil {
 		lease.Release()
-		writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_UAC_RPC", err.Error())
+		slog.Warn("agent UAC stage RPC failed", "machine_id", machineID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_UAC_RPC", "endpoint UAC operation failed")
 		return
 	}
 	if !resp.OK || resp.Status == nil {
@@ -384,6 +387,14 @@ func (s *Server) handleTypeSessionUAC(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "ERR_SESSION_INACTIVE", "session is not active")
 		return
 	}
+	if sess.TechnicianID != id.Subject {
+		writeJSONError(w, http.StatusForbidden, "ERR_FORBIDDEN", "UAC typing is restricted to the session owner")
+		return
+	}
+	if !sess.ViewerConnected {
+		writeJSONError(w, http.StatusConflict, protocol.ErrCodeActiveSupportSessionRequired, "viewer must be connected before typing UAC credentials")
+		return
+	}
 	if time.Now().UTC().After(sess.ExpiresAt) {
 		writeJSONError(w, http.StatusGone, "ERR_SESSION_EXPIRED", "session has expired")
 		return
@@ -393,32 +404,23 @@ func (s *Server) handleTypeSessionUAC(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !pol.AllowElevatedTerminal {
-		writeJSONError(w, http.StatusForbidden, "ERR_UAC_INJECTION_DISABLED", "elevated admin access is disabled by policy")
+	if !pol.AllowElevatedTerminal || !pol.AllowRemoteUACControl {
+		writeJSONError(w, http.StatusForbidden, "ERR_UAC_INJECTION_DISABLED", "remote UAC credential injection is disabled by policy")
 		return
 	}
 
-	// Enforce step-up TOTP verification if the operator has a confirmed TOTP enrollment.
-	var secret string
-	var confirmed int
-	totpErr := s.store.db.QueryRowContext(r.Context(), "SELECT secret_b32, confirmed FROM user_totp WHERE username = ?", id.Subject).Scan(&secret, &confirmed)
-	if totpErr == nil && confirmed != 0 {
-		code := strings.TrimSpace(req.TOTPCode)
-		if code == "" {
-			writeJSONError(w, http.StatusForbidden, "ERR_STEPUP_TOTP_REQUIRED", "step-up TOTP verification code is required for UAC credential injection")
-			return
-		}
-		if !VerifyTOTPCode(secret, code, time.Now().UTC()) {
+	if status, code, msg, ok := s.verifyStepUpTOTP(r.Context(), id, req.TOTPCode); !ok {
+		if code == "ERR_INVALID_TOTP" {
 			_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "UAC_STEPUP_FAILED", m.ID, sess.TicketRef, map[string]string{
 				"hostname":   m.Hostname,
 				"session_id": sessionID,
 			})
-			writeJSONError(w, http.StatusForbidden, "ERR_INVALID_TOTP", "invalid TOTP step-up verification code")
-			return
 		}
+		writeJSONError(w, status, code, msg)
+		return
 	}
 
-	lease, ok := s.acquireFilePAM(w, r, id, req.PAMDomain, req.PAMUsername, req.PAMPassword)
+	lease, ok := s.acquireAdminPAM(w, r, id, req.PAMDomain, req.PAMUsername, req.PAMPassword)
 	if !ok {
 		return
 	}
@@ -437,7 +439,8 @@ func (s *Server) handleTypeSessionUAC(w http.ResponseWriter, r *http.Request) {
 			credsCopy.Password = ""
 		}
 		lease.Release()
-		writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", fmt.Sprintf("failed opening agent UAC stream: %v", err))
+		slog.Warn("failed opening agent UAC stream", "machine_id", m.ID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", "failed opening endpoint UAC stream")
 		return
 	}
 	defer func() { _ = stream.Close() }()
@@ -456,7 +459,8 @@ func (s *Server) handleTypeSessionUAC(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		lease.Release()
-		writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_UAC_RPC", err.Error())
+		slog.Warn("agent UAC type RPC failed", "machine_id", m.ID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_UAC_RPC", "endpoint UAC operation failed")
 		return
 	}
 	if !resp.OK {
@@ -532,7 +536,11 @@ func (s *Server) handleGetSessionViewerCaps(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusNotFound, "ERR_NOT_FOUND", "machine not found")
 		return
 	}
-	pol := s.store.GetEffectivePolicy(r.Context(), m.GroupName)
+	pol, err := s.store.GetEffectivePolicy(r.Context(), m.GroupName)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed loading effective policy")
+		return
+	}
 
 	canInjectPAM := id.Role == RoleAdmin && s.pam != nil && s.pam.Provider() != config.PAMProviderSystem && pol.AllowElevatedTerminal
 	pamProvider := ""
@@ -648,11 +656,11 @@ func (s *Server) handleUnlockSessionUser(w http.ResponseWriter, r *http.Request)
 	}
 
 	dom, usr, pwd, ok := s.unattended.GetUnlockCredential(sess.UnattendedGrantID)
-	if !ok || pwd == "" {
+	if !ok || len(pwd) == 0 {
 		writeJSONError(w, http.StatusNotFound, protocol.ErrCodeNoUnlockCredential, "no temporary user unlock password is available for this maintenance window")
 		return
 	}
-	defer func() { pwd = "" }()
+	defer clear(pwd)
 
 	mode := strings.TrimSpace(req.Mode)
 	if mode == "" {
@@ -670,7 +678,7 @@ func (s *Server) handleUnlockSessionUser(w http.ResponseWriter, r *http.Request)
 	credsCopy := &protocol.PAMCredentials{
 		Domain:   dom,
 		Username: usr,
-		Password: pwd,
+		Password: string(pwd),
 	}
 	defer func() {
 		credsCopy.Password = ""
@@ -678,7 +686,8 @@ func (s *Server) handleUnlockSessionUser(w http.ResponseWriter, r *http.Request)
 
 	stream, err := s.hub.OpenSubStream(m.ID, protocol.StreamMagicUAC)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", fmt.Sprintf("failed opening agent UAC stream: %v", err))
+		slog.Warn("failed opening agent unlock stream", "machine_id", m.ID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", "failed opening endpoint UAC stream")
 		return
 	}
 	defer func() { _ = stream.Close() }()
@@ -688,15 +697,17 @@ func (s *Server) handleUnlockSessionUser(w http.ResponseWriter, r *http.Request)
 		TypeMode:     mode,
 		AllowLogonUI: true,
 		LogonUIOnly:  true,
+		ExpectedUser: grant.ApprovedByUser,
 		TicketRef:    sess.TicketRef,
 		Actor:        id.Subject,
 		Credentials:  credsCopy,
 	})
 	credsCopy.Password = ""
-	pwd = ""
+	clear(pwd)
 
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_UAC_RPC", err.Error())
+		slog.Warn("agent unlock RPC failed", "machine_id", m.ID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_UAC_RPC", "endpoint UAC operation failed")
 		return
 	}
 	if !resp.OK {

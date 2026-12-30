@@ -22,17 +22,27 @@ func TestUACInjectionPolicyManualAndOpenBaoLeaseHold(t *testing.T) {
 	adminCookie := issueCookieForTest(t, srv, "adm1", RoleAdmin)
 	techCookie := issueCookieForTest(t, srv, "tech1", RoleTechnician)
 
-	// Enable elevated operations in policy.
+	// Enable elevated operations and remote UAC control in policy.
 	_ = doJSONReq(t, handler, http.MethodPut, "/api/policies", adminCookie, Policy{
 		ID:                    "global",
 		ConsentTimeoutSeconds: 45,
 		MaxSessionMinutes:     60,
+		AllowRemoteUACControl: true,
 		AllowTerminal:         true,
 		AllowElevatedTerminal: true,
 		MaxTerminalMinutes:    15,
 		FileTransferMode:      "both",
 		MaxFileTransferMB:     50,
 	})
+
+	// Seed active viewer-connected support session owned by adm1 (required for remote UAC injection).
+	if _, err := store.db.ExecContext(t.Context(), `
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'adm1', 'Admin One', 'oidc', 'INC-400', 'attended', 'granted', 'active', 1, 'tok', 'hmac', ?, ?)`,
+		protocol.NewUUID(), m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+	); err != nil {
+		t.Fatalf("seed active session: %v", err)
+	}
 
 	// 1. Default system PAM mode rejects UAC injection with ERR_UAC_REQUIRES_PAM.
 	sysRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/uac/inject", adminCookie, map[string]any{
@@ -239,6 +249,7 @@ func TestSessionUACTypeRBACPolicyOpenBaoLeaseHoldAndAudit(t *testing.T) {
 		ID:                    "global",
 		ConsentTimeoutSeconds: 45,
 		MaxSessionMinutes:     60,
+		AllowRemoteUACControl: true,
 		AllowTerminal:         true,
 		AllowElevatedTerminal: true,
 		MaxTerminalMinutes:    15,
@@ -248,8 +259,8 @@ func TestSessionUACTypeRBACPolicyOpenBaoLeaseHoldAndAudit(t *testing.T) {
 
 	sessID := protocol.NewUUID()
 	_, err := store.db.ExecContext(t.Context(), `
-		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, session_mode, consent_status, status, ephemeral_token, relay_hmac_key, started_at, expires_at)
-		VALUES (?, ?, 'adm1', 'Admin One', 'oidc', 'INC-555', 'attended', 'granted', 'active', 'tok', 'hmac', ?, ?)`,
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'adm1', 'Admin One', 'oidc', 'INC-555', 'attended', 'granted', 'active', 1, 'tok', 'hmac', ?, ?)`,
 		sessID, m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
 	)
 	if err != nil {

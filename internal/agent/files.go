@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -60,12 +61,67 @@ func (a *Agent) handleFileTransferStream(_ context.Context, stream net.Conn) {
 		return
 	}
 
-	slog.Debug("agent file transfer request", "op", req.Op, "path", req.Path, "dest_dir", req.DestDir, "filename", req.Filename, "size", req.Size, "pam", req.Credentials != nil)
-	if req.Credentials != nil {
+	slog.Debug("agent file transfer request", "op", req.Op, "path", req.Path, "dest_dir", req.DestDir, "filename", req.Filename, "size", req.Size, "pam", req.Credentials != nil, "user_context_only", req.UserContextOnly)
+	if req.Path != "" {
+		if err := validateAgentLocalPath(req.Path); err != nil {
+			writeFileErr(stream, "ERR_INVALID_PATH", err.Error())
+			return
+		}
+	}
+	if req.DestDir != "" {
+		if err := validateAgentLocalPath(req.DestDir); err != nil {
+			writeFileErr(stream, "ERR_INVALID_PATH", err.Error())
+			return
+		}
+	}
+	if req.Credentials != nil && !req.UserContextOnly {
 		execFileTransferWithPAM(stream, req)
 		return
 	}
+	if runtime.GOOS == "windows" {
+		a.mu.Lock()
+		hasActive := a.activeSession != nil
+		a.mu.Unlock()
+		if !hasActive {
+			writeFileErr(stream, protocol.ErrCodeActiveSupportSessionRequired, "an active support session is required for user-context file operations")
+			return
+		}
+		execFileTransferAsConsoleUser(stream, req)
+		return
+	}
 	handleFileRequest(stream, stream, req)
+}
+
+func validateAgentLocalPath(raw string) error {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return nil
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return errors.New("path contains invalid control characters")
+		}
+	}
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`) {
+		return errors.New("UNC and device paths are not allowed")
+	}
+	if runtime.GOOS == "windows" {
+		if len(p) < 2 || !((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) || p[1] != ':' {
+			return errors.New("path must be an absolute local drive path")
+		}
+		if len(p) > 2 && p[2] != '\\' && p[2] != '/' {
+			return errors.New("drive-relative paths are not allowed")
+		}
+		if strings.Contains(p[2:], ":") {
+			return errors.New("alternate data streams are not allowed")
+		}
+	}
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return errors.New("parent directory traversal ('..') is not allowed")
+		}
+	}
+	return nil
 }
 
 // RunFileWorker executes a single file transfer RPC on stdin/stdout inside a PAM-impersonated child process.

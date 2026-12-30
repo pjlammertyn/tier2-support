@@ -2,6 +2,8 @@ package protocol
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha1"
 	"encoding/binary"
 	"testing"
 	"time"
@@ -103,5 +105,74 @@ func TestEnvelopeFrameIO(t *testing.T) {
 	}
 	if cmd.TicketRef != "INC-100" || cmd.SessionMode != SessionModeAttended {
 		t.Fatalf("unexpected decoded command: %+v", cmd)
+	}
+}
+
+func TestMediaPayloadAndReplayWindow(t *testing.T) {
+	wrapped := EncodeMediaPayload(42, []byte("rtp-bytes"))
+	seq, media, err := DecodeMediaPayload(wrapped)
+	if err != nil {
+		t.Fatalf("DecodeMediaPayload: %v", err)
+	}
+	if seq != 42 || string(media) != "rtp-bytes" {
+		t.Fatalf("unexpected decoded media: seq=%d media=%q", seq, media)
+	}
+	if _, _, err := DecodeMediaPayload([]byte{1, 2, 3}); err == nil {
+		t.Fatal("expected error for short media payload")
+	}
+
+	var rw ReplayWindow
+	if !rw.Accept(10) || !rw.Accept(12) || !rw.Accept(11) {
+		t.Fatal("expected in-order and in-window out-of-order packets accepted")
+	}
+	if rw.Accept(12) || rw.Accept(11) {
+		t.Fatal("expected duplicate packets rejected")
+	}
+	if !rw.Accept(100) {
+		t.Fatal("expected window advance accepted")
+	}
+	if rw.Accept(36) {
+		t.Fatal("expected packet older than 64 behind maxSeq rejected")
+	}
+}
+
+func TestVerifySTUNMessageIntegrity(t *testing.T) {
+	icePwd := "supersecreticepwd12345678"
+	username := []byte("ufragA:ufragB")
+	pad := (4 - len(username)%4) % 4
+	userAttrLen := 4 + len(username) + pad
+	miAttrLen := 4 + stunMessageIntegrityLen
+	totalAttrLen := userAttrLen + miAttrLen
+
+	pkt := make([]byte, stunMinHeaderSize+totalAttrLen)
+	binary.BigEndian.PutUint16(pkt[0:2], 0x0001)
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalAttrLen))
+	binary.BigEndian.PutUint32(pkt[4:8], stunMagicCookie)
+	binary.BigEndian.PutUint16(pkt[20:22], stunAttrUsername)
+	binary.BigEndian.PutUint16(pkt[22:24], uint16(len(username)))
+	copy(pkt[24:], username)
+
+	miOff := stunMinHeaderSize + userAttrLen
+	binary.BigEndian.PutUint16(pkt[miOff:miOff+2], stunAttrMessageIntegrity)
+	binary.BigEndian.PutUint16(pkt[miOff+2:miOff+4], stunMessageIntegrityLen)
+
+	mac := hmac.New(sha1.New, []byte(icePwd))
+	mac.Write(pkt[:miOff])
+	copy(pkt[miOff+4:miOff+4+stunMessageIntegrityLen], mac.Sum(nil))
+
+	orig := append([]byte(nil), pkt...)
+	if !VerifySTUNMessageIntegrity(pkt, icePwd) {
+		t.Fatal("expected valid STUN MESSAGE-INTEGRITY to pass")
+	}
+	if !bytes.Equal(pkt, orig) {
+		t.Fatal("VerifySTUNMessageIntegrity mutated input datagram")
+	}
+	if VerifySTUNMessageIntegrity(pkt, "wrong-password") {
+		t.Fatal("expected wrong ICE password to fail")
+	}
+	tampered := append([]byte(nil), pkt...)
+	tampered[25] ^= 0x01
+	if VerifySTUNMessageIntegrity(tampered, icePwd) {
+		t.Fatal("expected tampered STUN packet to fail")
 	}
 }

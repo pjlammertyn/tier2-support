@@ -12,10 +12,11 @@
          executes deployment, and cleans up remote staging directories.
 .EXAMPLE
     .\scripts\deploy-endpoint-remotely.ps1 `
-        -ComputerName "cwict1" `
-        -UserName "pieterjan" `
+        -ComputerName "endpoint.example.com" `
+        -UserName "DOMAIN\admin" `
         -ConsoleBaseUrl "https://tier2.internal.lan" `
         -ConsoleUdpRelay "tier2.internal.lan:3478" `
+        -ExpectedTailRemoteSha256 "<64-hex-sha256>" `
         -RootCaCertSource ".\certs\ca.crt"
 #>
 
@@ -38,6 +39,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$EnrollmentToken = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$ExpectedTailRemoteSha256 = "",
 
     [Parameter(Mandatory = $false)]
     [string]$ExpectedSignerThumbprint = "",
@@ -73,11 +77,21 @@ param(
     [switch]$BuildAgent,
 
     [Parameter(Mandatory = $false)]
-    [switch]$UseSSL
+    [switch]$AllowInsecureWinRM
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+
+if (-not ($ConsoleBaseUrl -match '^https://')) {
+    throw "ConsoleBaseUrl must use https:// (got '$ConsoleBaseUrl')."
+}
+if (-not $EnrollmentToken -and $env:TIER2_ENROLLMENT_TOKEN) {
+    $EnrollmentToken = $env:TIER2_ENROLLMENT_TOKEN
+}
+if ($EnrollmentToken -and $ComputerName.Count -gt 1) {
+    throw "Refusing to reuse a single -EnrollmentToken across multiple target hosts. Use -ConsoleSessionCookie or -ConsoleSqliteDbPath."
+}
 
 $RepoRoot            = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $FetchScriptPath     = Join-Path $PSScriptRoot "fetch-tailremote.ps1"
@@ -137,7 +151,7 @@ if ($BuildAgent -or -not (Test-Path $AgentBinarySource)) {
         $env:GOOS = "windows"
         $env:GOARCH = "amd64"
         $env:CGO_ENABLED = "0"
-        go build -trimpath -ldflags="-s -w" -o $AgentBinarySource ./cmd/tier2-agent
+        go build -mod=readonly -trimpath -ldflags="-s -w" -o $AgentBinarySource ./cmd/tier2-agent
         if ($LASTEXITCODE -ne 0) {
             throw "go build ./cmd/tier2-agent failed (exit code $LASTEXITCODE)."
         }
@@ -147,6 +161,13 @@ if ($BuildAgent -or -not (Test-Path $AgentBinarySource)) {
     }
 } else {
     Write-Host "[Prep 3/3] Using existing agent binary: $AgentBinarySource" -ForegroundColor DarkGray
+}
+
+if ($ExpectedTailRemoteSha256 -and (Test-Path $TailRemotePath)) {
+    $actualTrHash = (Get-FileHash -Path $TailRemotePath -Algorithm SHA256).Hash.ToLower()
+    if ($actualTrHash -ne $ExpectedTailRemoteSha256.Trim().ToLower()) {
+        throw "Local tailremote.exe SHA-256 mismatch! Expected $ExpectedTailRemoteSha256, got $actualTrHash"
+    }
 }
 
 foreach ($required in @($DeployScriptPath, $AgentBinarySource, $RootCaCertSource)) {
@@ -206,17 +227,25 @@ foreach ($target in $ComputerName) {
     $sessionParams = @{
         ComputerName = $target
         Credential   = $Credential
-    }
-    if ($UseSSL) {
-        $sessionParams.UseSSL = $true
+        UseSSL       = (-not $AllowInsecureWinRM)
     }
 
     $session = New-PSSession @sessionParams
-    $remoteStage = "C:\Windows\Temp\tier2-deploy-" + ([guid]::NewGuid().ToString("N"))
+    $remoteStage = "C:\Windows\SystemTemp\tier2-deploy-" + ([guid]::NewGuid().ToString("N"))
 
     try {
         Invoke-Command -Session $session -ScriptBlock {
             New-Item -ItemType Directory -Path $using:remoteStage -Force | Out-Null
+            $acl = Get-Acl -LiteralPath $using:remoteStage
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.Access | ForEach-Object { [void]$acl.RemoveAccessRule($_) }
+            $sysSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+            $admSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+            $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+            $acl.SetOwner($admSid)
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+            Set-Acl -LiteralPath $using:remoteStage -AclObject $acl
         }
 
         Copy-Item -ToSession $session -Destination $remoteStage -Path @(
@@ -227,15 +256,20 @@ foreach ($target in $ComputerName) {
 
         Invoke-Command -Session $session -ScriptBlock {
             $ErrorActionPreference = "Stop"
-            & (Join-Path $using:remoteStage $using:DeployFileName) `
-                -ConsoleBaseUrl $using:ConsoleBaseUrl `
-                -ConsoleUdpRelay $using:ConsoleUdpRelay `
-                -EnrollmentToken $using:targetToken `
-                -ExpectedSignerThumbprint $using:ExpectedSignerThumbprint `
-                -AgentBinarySource (Join-Path $using:remoteStage $using:AgentFileName) `
-                -RootCaCertSource (Join-Path $using:remoteStage $using:CaFileName) `
-                -MaxSessionMinutes $using:MaxSessionMinutes `
-                -IdleTimeoutMinutes $using:IdleTimeoutMinutes
+            $deployParams = @{
+                ConsoleBaseUrl           = $using:ConsoleBaseUrl
+                ConsoleUdpRelay          = $using:ConsoleUdpRelay
+                EnrollmentToken          = $using:targetToken
+                ExpectedSignerThumbprint = $using:ExpectedSignerThumbprint
+                AgentBinarySource        = (Join-Path $using:remoteStage $using:AgentFileName)
+                RootCaCertSource         = (Join-Path $using:remoteStage $using:CaFileName)
+                MaxSessionMinutes        = $using:MaxSessionMinutes
+                IdleTimeoutMinutes       = $using:IdleTimeoutMinutes
+            }
+            if ($using:ExpectedTailRemoteSha256) {
+                $deployParams.ExpectedTailRemoteSha256 = $using:ExpectedTailRemoteSha256
+            }
+            & (Join-Path $using:remoteStage $using:DeployFileName) @deployParams
         }
 
         Write-Host "==> Completed deployment to $target." -ForegroundColor Green

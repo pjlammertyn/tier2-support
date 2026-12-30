@@ -23,6 +23,8 @@ var (
 	// ErrNoActiveConsoleSession indicates no interactive user session is attached to the physical console.
 	ErrNoActiveConsoleSession = errors.New("no active console session")
 
+	spawnPipeMu sync.Mutex
+
 	userenvDLL               = windows.NewLazySystemDLL("userenv.dll")
 	procCreateEnvBlock       = userenvDLL.NewProc("CreateEnvironmentBlock")
 	procDestroyEnvBlock      = userenvDLL.NewProc("DestroyEnvironmentBlock")
@@ -119,6 +121,7 @@ func runWithSpawn(exePath string, spawn func() (windows.ProcessInformation, wind
 	}()
 
 	var stdoutBuf, stderrBuf lockedBuffer
+	defer func() { clear(stdoutBuf.buf.Bytes()) }()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -279,13 +282,16 @@ func spawnWithPrimaryToken(primaryToken windows.Token, exePath string, args []st
 		Length:        uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		InheritHandle: 1,
 	}
+	spawnPipeMu.Lock()
 	if capturePipes {
 		if err := windows.CreatePipe(&outRead, &outWrite, &sa, 0); err != nil {
+			spawnPipeMu.Unlock()
 			return pi, 0, 0, fmt.Errorf("CreatePipe stdout: %w", err)
 		}
 		if err := windows.CreatePipe(&errRead, &errWrite, &sa, 0); err != nil {
 			_ = windows.CloseHandle(outRead)
 			_ = windows.CloseHandle(outWrite)
+			spawnPipeMu.Unlock()
 			return pi, 0, 0, fmt.Errorf("CreatePipe stderr: %w", err)
 		}
 		_ = windows.SetHandleInformation(outRead, windows.HANDLE_FLAG_INHERIT, 0)
@@ -303,6 +309,7 @@ func spawnWithPrimaryToken(primaryToken windows.Token, exePath string, args []st
 				_ = windows.CloseHandle(errRead)
 				_ = windows.CloseHandle(errWrite)
 			}
+			spawnPipeMu.Unlock()
 			return pi, 0, 0, fmt.Errorf("CreatePipe stdin: %w", err)
 		}
 		_ = windows.SetHandleInformation(inWrite, windows.HANDLE_FLAG_INHERIT, 0)
@@ -324,6 +331,7 @@ func spawnWithPrimaryToken(primaryToken windows.Token, exePath string, args []st
 			_ = windows.CloseHandle(inRead)
 			_ = windows.CloseHandle(inWrite)
 		}
+		spawnPipeMu.Unlock()
 		return pi, 0, 0, err
 	}
 
@@ -341,6 +349,7 @@ func spawnWithPrimaryToken(primaryToken windows.Token, exePath string, args []st
 		&si,
 		&pi,
 	)
+	spawnPipeMu.Unlock()
 
 	if capturePipes {
 		_ = windows.CloseHandle(outWrite)

@@ -147,16 +147,7 @@
         -webkit-font-smoothing: antialiased;
       }
     </style>
-    <script>
-      (function () {
-        try {
-          var t = localStorage.getItem('tier2_theme');
-          if (t === 'dark' || t === 'light') {
-            document.documentElement.dataset.theme = t;
-          }
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <tier2-app></tier2-app>

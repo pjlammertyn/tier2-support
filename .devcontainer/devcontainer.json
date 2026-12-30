@@ -1,0 +1,46 @@
+{
+  "name": "Tier2 Support (Secure Go + Node AI Dev Container)",
+  "build": {
+    "dockerfile": "Containerfile",
+    "context": "."
+  },
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,Z",
+  "initializeCommand": "mkdir -p \"${localEnv:HOME}/.config/varlock\" && chmod 700 \"${localEnv:HOME}/.config/varlock\"",
+  "mounts": [
+    "source=${localEnv:HOME}/.gemini,target=/home/dev/.gemini,type=bind,Z",
+    "source=${localEnv:HOME}/.config/varlock,target=/home/dev/.config/varlock,type=bind,Z"
+  ],
+  "containerUser": "dev",
+  "remoteUser": "dev",
+  "updateRemoteUserUID": false,
+  "waitFor": "postStartCommand",
+  "runArgs": [
+    "--userns=keep-id",
+    "--security-opt=no-new-privileges:true",
+    "--cap-drop=ALL"
+  ],
+  "remoteEnv": {
+    "SSH_AUTH_SOCK": "",
+    "RTK_TELEMETRY_DISABLED": "1",
+    "DO_NOT_TRACK": "1",
+    "GORTEX_DAEMON_SOCKET": "/home/dev/.gortex/cache/daemon.sock"
+  },
+  "forwardPorts": [8443, 5173],
+  "portsAttributes": {
+    "8443": { "label": "Tier2 Console", "onAutoForward": "silent" },
+    "5173": { "label": "Web Dev Server (Vite)", "onAutoForward": "silent" }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go"
+      ]
+    },
+    "zed": {
+      "extensions": []
+    }
+  },
+  "postCreateCommand": "bash /workspace/.devcontainer/post-create.sh",
+  "postStartCommand": "bash /workspace/.devcontainer/post-start.sh"
+}

@@ -385,25 +385,15 @@ func spawnElevatedGUIApp(req protocol.ElevatedAppRequest) (*managedElevatedApp, 
 		}
 	}
 
-	var primaryToken windows.Token
-	var displayUser string
-	if req.Credentials != nil {
-		tok, u, err := logonElevatedPrimaryToken(req.Credentials)
-		if err != nil {
-			return nil, err
+	if req.Credentials == nil {
+		return nil, &elevatedAppLaunchError{
+			code: protocol.ErrCodePAMCredentialsRequired,
+			msg:  "explicit PAM administrator credentials are required to launch elevated GUI applications",
 		}
-		primaryToken = tok
-		displayUser = u
-	} else {
-		tok, err := duplicateSelfPrimaryToken()
-		if err != nil {
-			return nil, &elevatedAppLaunchError{
-				code: "ERR_APP_LAUNCH",
-				msg:  err.Error(),
-			}
-		}
-		primaryToken = tok
-		displayUser = `NT AUTHORITY\SYSTEM`
+	}
+	primaryToken, displayUser, err := logonElevatedPrimaryToken(req.Credentials)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { _ = primaryToken.Close() }()
 

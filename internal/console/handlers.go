@@ -2,9 +2,13 @@ package console
 
 import (
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -39,9 +43,10 @@ type Server struct {
 	sessions   *SessionManager
 	oidc       *OIDCAuthenticator
 	ad         *ADAuthenticator
-	caCert     *x509.Certificate
-	caSigner   crypto.Signer
-	startedAt  time.Time
+	caCert       *x509.Certificate
+	caSigner     crypto.Signer
+	startedAt    time.Time
+	enrollLimits *authRateLimiter
 }
 
 // NewServer builds the complete Console HTTP handler graph.
@@ -76,9 +81,10 @@ func NewServer(
 		pam:        pm,
 		uacLeases:  newUACLeaseRegistry(),
 		sessions:   sessions,
-		oidc:       oidcAuth,
-		ad:         adAuth,
-		startedAt:  time.Now().UTC(),
+		oidc:         oidcAuth,
+		ad:           adAuth,
+		startedAt:    time.Now().UTC(),
+		enrollLimits: newAuthRateLimiter(10, 5*time.Minute, 5*time.Minute),
 	}
 	if cfg.Server.AgentCACertPath != "" && cfg.Server.AgentCAKeyPath != "" {
 		if err := s.loadAgentCA(cfg.Server.AgentCACertPath, cfg.Server.AgentCAKeyPath); err != nil {
@@ -86,6 +92,16 @@ func NewServer(
 		}
 	}
 	return s, nil
+}
+
+// Close stops background Console goroutines and scrubs in-memory caches.
+func (s *Server) Close() {
+	if s.pam != nil {
+		s.pam.Close()
+	}
+	if s.relay != nil {
+		s.relay.Close()
+	}
 }
 
 // SetAgentCA injects an in-memory or test Agent CA certificate and signer.
@@ -170,18 +186,18 @@ func (s *Server) Handler() http.Handler {
 		s.releases.HandleAgentDownload(w, r, r.PathValue("id"))
 	})
 
-	// UI WebSocket & Viewer reverse proxy
-	mux.Handle("GET /ws/ui", s.sessions.RequireAuth(http.HandlerFunc(s.hub.HandleUIWS)))
-	mux.Handle("/viewer/", s.sessions.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id, _ := IdentityFromContext(r.Context())
-		s.relay.ServeViewer(w, r, id)
-	})))
-
 	// Fleet & Support Session endpoints
 	allRoles := RequireRoles(RoleAdmin, RoleTechnician, RoleAuditor)
 	techRoles := RequireRoles(RoleAdmin, RoleTechnician)
 	adminOnly := RequireRoles(RoleAdmin)
 	auditRoles := RequireRoles(RoleAdmin, RoleAuditor)
+
+	// UI WebSocket & Viewer reverse proxy
+	mux.Handle("GET /ws/ui", s.sessions.RequireAuth(http.HandlerFunc(s.hub.HandleUIWS)))
+	mux.Handle("/viewer/", s.sessions.RequireAuth(techRoles(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, _ := IdentityFromContext(r.Context())
+		s.relay.ServeViewer(w, r, id)
+	}))))
 
 	mux.Handle("GET /api/machines", s.sessions.RequireAuth(allRoles(http.HandlerFunc(s.handleListMachines))))
 	mux.Handle("GET /api/machines/{id}/details", s.sessions.RequireAuth(allRoles(http.HandlerFunc(s.handleGetMachineDetails))))
@@ -191,7 +207,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/machines/{id}/revoke", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleRevokeMachine))))
 	mux.Handle("DELETE /api/machines/{id}", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleDeleteMachine))))
 	mux.Handle("GET /api/groups", s.sessions.RequireAuth(allRoles(http.HandlerFunc(s.handleListGroups))))
-	mux.Handle("POST /api/groups/rename", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleRenameGroup))))
+	mux.Handle("POST /api/groups/rename", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleRenameGroup))))
 	mux.Handle("GET /api/stats", s.sessions.RequireAuth(allRoles(http.HandlerFunc(s.handleGetStats))))
 	mux.Handle("GET /api/sessions", s.sessions.RequireAuth(allRoles(http.HandlerFunc(s.handleListSessions))))
 	mux.Handle("POST /api/machines/{id}/sessions/start", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleStartSession))))
@@ -220,7 +236,6 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/machines/{id}/files/history", s.sessions.RequireAuth(allRoles(http.HandlerFunc(s.handleListMachineFileTransfers))))
 	mux.Handle("POST /api/machines/{id}/files/mkdir", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleCreateMachineDir))))
 	mux.Handle("POST /api/machines/{id}/files/upload", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleUploadMachineFile))))
-	mux.Handle("GET /api/machines/{id}/files/download", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleDownloadMachineFile))))
 	mux.Handle("POST /api/machines/{id}/files/download", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleDownloadMachineFilePost))))
 	mux.Handle("POST /api/machines/{id}/update", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleDispatchUpdate))))
 
@@ -262,7 +277,8 @@ func (s *Server) Handler() http.Handler {
 	// Embedded SPA Frontend
 	mux.Handle("/", StaticHandler())
 
-	return SecurityHeaders(mux)
+	allowDev := s.sessions != nil && s.sessions.devFallbackIdentity() != nil
+	return SecurityHeaders(CSRFProtection(allowDev)(mux))
 }
 
 func (s *Server) handleAuthProviders(w http.ResponseWriter, _ *http.Request) {
@@ -281,9 +297,7 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if id, err := s.sessions.Authenticate(r); err == nil {
-		if s.pam != nil {
-			s.pam.ClearSessionCache(id.SessionID)
-		}
+		s.disconnectOperatorSession(id.SessionID, "logout")
 		_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "AUTH_LOGOUT", "", "", nil)
 	}
 	s.sessions.ClearCookie(r.Context(), w, r)
@@ -363,6 +377,12 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "ERR_CA_UNCONFIGURED", "agent CA is not initialized")
 		return
 	}
+	enrollIPKey := "enroll:" + clientIPFromRequest(r)
+	now := time.Now().UTC()
+	if s.enrollLimits.isLocked(enrollIPKey, now) {
+		writeJSONError(w, http.StatusTooManyRequests, "ERR_RATE_LIMITED", "too many failed enrollment attempts; try again later")
+		return
+	}
 	enrollKey := strings.TrimSpace(r.Header.Get("X-Enrollment-Key"))
 	if enrollKey == "" {
 		writeJSONError(w, http.StatusUnauthorized, "ERR_MISSING_ENROLL_KEY", "X-Enrollment-Key header is required")
@@ -395,33 +415,60 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_CSR_SIG", "CSR signature verification failed")
 		return
 	}
+	// Reject weak public keys and omit KeyUsageKeyEncipherment for non-RSA keys.
+	keyUsage := x509.KeyUsageDigitalSignature
+	switch pub := csr.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		if pub.Curve.Params().BitSize < 256 {
+			writeJSONError(w, http.StatusBadRequest, "ERR_WEAK_KEY", "ECDSA key must be at least P-256")
+			return
+		}
+	case *rsa.PublicKey:
+		if pub.N.BitLen() < 2048 {
+			writeJSONError(w, http.StatusBadRequest, "ERR_WEAK_KEY", "RSA key must be at least 2048 bits")
+			return
+		}
+		keyUsage |= x509.KeyUsageKeyEncipherment
+	case ed25519.PublicKey:
+	default:
+		writeJSONError(w, http.StatusBadRequest, "ERR_UNSUPPORTED_KEY", "unsupported CSR public key type")
+		return
+	}
+
+	// Check hardware_uuid uniqueness BEFORE consuming a single-use token.
+	var existingID string
+	if err := s.store.db.QueryRowContext(r.Context(), "SELECT id FROM machines WHERE hardware_uuid = ?", req.HardwareUUID).Scan(&existingID); err == nil && existingID != "" {
+		writeJSONError(w, http.StatusConflict, "ERR_ALREADY_ENROLLED", "machine hardware_uuid is already enrolled; admin re-enrollment required")
+		return
+	}
 
 	machineID := protocol.NewUUID()
 	ok, err := s.store.ConsumeEnrollmentToken(r.Context(), enrollKey, machineID, s.cfg.Server.EnrollmentTokens)
 	if err != nil || !ok {
+		s.enrollLimits.recordFailure(enrollIPKey, now)
 		_, _ = s.store.AppendAudit(r.Context(), req.Hostname, "agent", "AUTH_FAIL", "", "", map[string]string{
-			"reason": "invalid_enrollment_token",
+			"reason":    "invalid_enrollment_token",
+			"client_ip": clientIPFromRequest(r),
 		})
 		writeJSONError(w, http.StatusForbidden, "ERR_INVALID_ENROLL_KEY", "invalid or already used enrollment key")
 		return
 	}
+	s.enrollLimits.reset(enrollIPKey)
 
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "ERR_CERT_SIGN", "failed generating serial")
 		return
 	}
-	now := time.Now().UTC()
 	tmpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      csr.Subject,
-		NotBefore:    now.Add(-5 * time.Minute),
-		NotAfter:     now.Add(365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}
-	if tmpl.Subject.CommonName == "" {
-		tmpl.Subject.CommonName = req.Hostname
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: machineID},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              keyUsage,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  false,
 	}
 	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, s.caCert, csr.PublicKey, s.caSigner)
 	if err != nil {
@@ -436,8 +483,13 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		lanIP = strings.Split(r.RemoteAddr, ":")[0]
 	}
 
+	globalPol, polErr := s.store.GetGlobalPolicy(r.Context())
+	if polErr != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "ERR_DB", "failed reading global policy")
+		return
+	}
 	approvalStatus := "approved"
-	if s.store.GetGlobalPolicy(r.Context()).RequireEnrollmentApproval {
+	if globalPol.RequireEnrollmentApproval {
 		approvalStatus = "pending"
 	}
 
@@ -452,6 +504,10 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		SessionState:    "offline",
 	})
 	if err != nil {
+		if errors.Is(err, ErrMachineAlreadyEnrolled) {
+			writeJSONError(w, http.StatusConflict, "ERR_ALREADY_ENROLLED", "machine hardware_uuid is already enrolled")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed storing enrolled machine")
 		return
 	}
@@ -555,10 +611,18 @@ func (s *Server) handleStartSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pol := s.store.GetEffectivePolicy(r.Context(), machine.GroupName)
+	pol, err := s.store.GetEffectivePolicy(r.Context(), machine.GroupName)
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "ERR_DB", "failed reading effective policy")
+		return
+	}
 	if pol.RequireTicketRegex != "" {
 		re, rxErr := regexp.Compile(pol.RequireTicketRegex)
-		if rxErr == nil && !re.MatchString(req.TicketRef) {
+		if rxErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "ERR_INVALID_POLICY", "invalid ticket policy regex")
+			return
+		}
+		if !re.MatchString(req.TicketRef) {
 			writeJSONError(w, http.StatusBadRequest, "ERR_TICKET_FORMAT", fmt.Sprintf("ticket reference must match policy regex %q", pol.RequireTicketRegex))
 			return
 		}
@@ -863,10 +927,15 @@ func (s *Server) handleRevokeGrant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUnattendedDashboard(w http.ResponseWriter, r *http.Request) {
+	id, _ := IdentityFromContext(r.Context())
 	data, err := s.unattended.GetDashboardData(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed loading unattended dashboard")
 		return
+	}
+	// Restrict audit log records to admin/auditor roles.
+	if id == nil || (id.Role != RoleAdmin && id.Role != RoleAuditor) {
+		data.AuditLogs = nil
 	}
 	writeJSON(w, http.StatusOK, data)
 }

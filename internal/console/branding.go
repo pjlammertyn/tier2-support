@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"unicode/utf8"
 
 	"tier2-support/internal/branding"
 	"tier2-support/internal/protocol"
@@ -42,6 +44,127 @@ type BrandingManager struct {
 	cfg   branding.Settings
 	store *Store
 	hub   *Hub
+
+	cacheMu         sync.RWMutex
+	cacheValid      bool
+	cachedLogo      []byte
+	cachedMIME      string
+	cachedVersion   string
+	cachedLogoB64   string
+	cachedHasCustom bool
+}
+
+func (m *BrandingManager) invalidateLogoCache() {
+	m.cacheMu.Lock()
+	m.cacheValid = false
+	m.cachedLogo = nil
+	m.cachedMIME = ""
+	m.cachedVersion = ""
+	m.cachedLogoB64 = ""
+	m.cachedHasCustom = false
+	m.cacheMu.Unlock()
+}
+
+func (m *BrandingManager) loadEffectiveLogoCached(ctx context.Context) (raw []byte, mime, version, b64 string, hasCustom bool) {
+	m.cacheMu.RLock()
+	if m.cacheValid {
+		rawCopy := append([]byte(nil), m.cachedLogo...)
+		mime, version, b64, hasCustom = m.cachedMIME, m.cachedVersion, m.cachedLogoB64, m.cachedHasCustom
+		m.cacheMu.RUnlock()
+		return rawCopy, mime, version, b64, hasCustom
+	}
+	m.cacheMu.RUnlock()
+
+	if dbCfg, err := m.loadDBOverrides(ctx); err == nil && strings.TrimSpace(dbCfg.LogoBase64) != "" {
+		if decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(dbCfg.LogoBase64)); decErr == nil {
+			if mType, valErr := branding.ValidateLogo(decoded); valErr == nil {
+				raw, mime, hasCustom = decoded, mType, true
+			}
+		}
+	}
+	if len(raw) == 0 {
+		if cfgRaw, cfgMIME, cfgB64, ok := m.resolveLogoFromConfig(); ok {
+			raw, mime, b64, hasCustom = cfgRaw, cfgMIME, cfgB64, true
+		} else {
+			raw, mime = branding.DefaultLogoPNG(), "image/png"
+		}
+	}
+	if hasCustom && b64 == "" {
+		b64 = base64.StdEncoding.EncodeToString(raw)
+	}
+	sum := sha256.Sum256(raw)
+	version = hex.EncodeToString(sum[:])[:12]
+
+	m.cacheMu.Lock()
+	m.cacheValid = true
+	m.cachedLogo = append([]byte(nil), raw...)
+	m.cachedMIME = mime
+	m.cachedVersion = version
+	m.cachedLogoB64 = b64
+	m.cachedHasCustom = hasCustom
+	m.cacheMu.Unlock()
+	return raw, mime, version, b64, hasCustom
+}
+
+func validateBrandingTextLengths(req BrandingUpdateRequest) error {
+	check := func(name, val string, max int) error {
+		if utf8.RuneCountInString(val) > max {
+			return fmt.Errorf("%s exceeds maximum length of %d characters", name, max)
+		}
+		return nil
+	}
+	if err := check("organization_name", req.OrganizationName, 120); err != nil {
+		return err
+	}
+	if err := check("console_title", req.ConsoleTitle, 120); err != nil {
+		return err
+	}
+	if err := check("console_subtitle", req.ConsoleSubtitle, 200); err != nil {
+		return err
+	}
+	fields := map[string]string{
+		"consent_window_title":    req.Texts.ConsentWindowTitle,
+		"badge_support":           req.Texts.BadgeSupport,
+		"consent_heading":         req.Texts.ConsentHeading,
+		"consent_subtitle":        req.Texts.ConsentSubtitle,
+		"label_technician":        req.Texts.LabelTechnician,
+		"label_ticket_ref":        req.Texts.LabelTicketRef,
+		"fallback_tech":           req.Texts.FallbackTech,
+		"countdown_fmt":           req.Texts.CountdownFmt,
+		"btn_decline":             req.Texts.BtnDecline,
+		"btn_allow":               req.Texts.BtnAllow,
+		"unattended_window_title": req.Texts.UnattendedWindowTitle,
+		"badge_maintenance":       req.Texts.BadgeMaintenance,
+		"unattended_heading":      req.Texts.UnattendedHeading,
+		"unattended_subtitle":     req.Texts.UnattendedSubtitle,
+		"label_reason":            req.Texts.LabelReason,
+		"fallback_reason":         req.Texts.FallbackReason,
+		"label_ticket_prefix":     req.Texts.LabelTicketPrefix,
+		"schedule_heading":        req.Texts.ScheduleHeading,
+		"max_window_fmt":          req.Texts.MaxWindowFmt,
+		"label_window_start":      req.Texts.LabelWindowStart,
+		"label_window_end":        req.Texts.LabelWindowEnd,
+		"btn_approve_window":      req.Texts.BtnApproveWindow,
+		"invalid_window_title":    req.Texts.InvalidWindowTitle,
+		"invalid_window_fmt":      req.Texts.InvalidWindowFmt,
+		"unlock_section_heading":  req.Texts.UnlockSectionHeading,
+		"unlock_password_label":   req.Texts.UnlockPasswordLabel,
+		"unlock_notice":           req.Texts.UnlockNotice,
+		"unlock_invalid_title":    req.Texts.UnlockInvalidTitle,
+		"unlock_invalid_msg":      req.Texts.UnlockInvalidMsg,
+		"banner_window_title":     req.Texts.BannerWindowTitle,
+		"banner_attended_fmt":     req.Texts.BannerAttendedFmt,
+		"banner_unattended_fmt":   req.Texts.BannerUnattendedFmt,
+		"banner_status_approved":  req.Texts.BannerStatusApproved,
+		"banner_status_connected": req.Texts.BannerStatusConnected,
+		"btn_banner_disconnect":   req.Texts.BtnBannerDisconnect,
+	}
+	for name, val := range fields {
+		if err := check(name, val, 500); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // NewBrandingManager constructs a BrandingManager backed by SQLite app_settings and Hub.
@@ -83,19 +206,8 @@ func (m *BrandingManager) resolveLogoFromConfig() ([]byte, string, string, bool)
 
 // GetLogo returns the effective logo bytes and MIME type (DB GUI upload > console.toml logo_path > built-in PNG).
 func (m *BrandingManager) GetLogo(ctx context.Context) ([]byte, string, error) {
-	dbCfg, err := m.loadDBOverrides(ctx)
-	if err == nil && strings.TrimSpace(dbCfg.LogoBase64) != "" {
-		raw, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(dbCfg.LogoBase64))
-		if decErr == nil {
-			if mime, valErr := branding.ValidateLogo(raw); valErr == nil {
-				return raw, mime, nil
-			}
-		}
-	}
-	if raw, mime, _, ok := m.resolveLogoFromConfig(); ok {
-		return raw, mime, nil
-	}
-	return branding.DefaultLogoPNG(), "image/png", nil
+	raw, mime, _, _, _ := m.loadEffectiveLogoCached(ctx)
+	return raw, mime, nil
 }
 
 // GetResponse returns sanitized effective branding, DB overrides, logo hash version, and localized text defaults.
@@ -112,10 +224,7 @@ func (m *BrandingManager) GetResponse(ctx context.Context) (BrandingResponse, er
 		Language:         branding.DefaultLanguage,
 	}
 	effective := branding.Merge(defaults, m.cfg, dbCfg)
-	hasCustomLogo := strings.TrimSpace(dbCfg.LogoBase64) != ""
-	if !hasCustomLogo {
-		_, _, _, hasCustomLogo = m.resolveLogoFromConfig()
-	}
+	_, _, version, _, hasCustomLogo := m.loadEffectiveLogoCached(ctx)
 
 	// Never leak raw base64 logo or host filesystem path into general metadata JSON responses.
 	effective.LogoBase64 = ""
@@ -126,10 +235,6 @@ func (m *BrandingManager) GetResponse(ctx context.Context) (BrandingResponse, er
 	overrides.LogoBase64 = ""
 	overrides.LogoMIMEType = ""
 	overrides.LogoPath = ""
-
-	logoBytes, _, _ := m.GetLogo(ctx)
-	sum := sha256.Sum256(logoBytes)
-	version := hex.EncodeToString(sum[:])[:12]
 
 	return BrandingResponse{
 		Effective:          effective,
@@ -147,20 +252,7 @@ func (m *BrandingManager) BuildAgentSyncCommand(ctx context.Context) (protocol.S
 		return protocol.SyncBrandingCommand{}, err
 	}
 	merged := branding.Merge(m.cfg, dbCfg)
-
-	var logoB64 string
-	hasCustomLogo := false
-	if strings.TrimSpace(dbCfg.LogoBase64) != "" {
-		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(dbCfg.LogoBase64)); err == nil {
-			if _, err := branding.ValidateLogo(raw); err == nil {
-				logoB64 = base64.StdEncoding.EncodeToString(raw)
-				hasCustomLogo = true
-			}
-		}
-	} else if _, _, b64, ok := m.resolveLogoFromConfig(); ok {
-		logoB64 = b64
-		hasCustomLogo = true
-	}
+	_, _, _, logoB64, hasCustomLogo := m.loadEffectiveLogoCached(ctx)
 
 	return protocol.SyncBrandingCommand{
 		OrganizationName: merged.OrganizationName,
@@ -173,6 +265,9 @@ func (m *BrandingManager) BuildAgentSyncCommand(ctx context.Context) (protocol.S
 
 // Update saves admin GUI branding overrides to SQLite, logs an audit entry, and pushes updates to UI and agents.
 func (m *BrandingManager) Update(ctx context.Context, req BrandingUpdateRequest, actor *Identity) (BrandingResponse, error) {
+	if err := validateBrandingTextLengths(req); err != nil {
+		return BrandingResponse{}, err
+	}
 	lang := strings.TrimSpace(req.Language)
 	if lang != "" {
 		if !branding.IsValidLanguage(lang) {
@@ -231,6 +326,7 @@ func (m *BrandingManager) Update(ctx context.Context, req BrandingUpdateRequest,
 	if err := m.store.SetSetting(ctx, brandingSettingKey, string(payload), actorID); err != nil {
 		return BrandingResponse{}, err
 	}
+	m.invalidateLogoCache()
 
 	_, _ = m.store.AppendAudit(ctx, actorID, actorRole, "BRANDING_UPDATED", "", "", map[string]any{
 		"organization_name": next.OrganizationName,
@@ -252,6 +348,7 @@ func (m *BrandingManager) Reset(ctx context.Context, actor *Identity) (BrandingR
 	if err := m.store.DeleteSetting(ctx, brandingSettingKey); err != nil {
 		return BrandingResponse{}, err
 	}
+	m.invalidateLogoCache()
 	actorID := "system"
 	actorRole := RoleAdmin
 	if actor != nil {

@@ -1,0 +1,102 @@
+FROM docker.io/library/golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS go-base
+FROM docker.io/library/node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
+
+# Base tools + ripgrep (used by rtk filters)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    ca-certificates \
+    ripgrep \
+    build-essential \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy Go toolchain
+COPY --from=go-base /usr/local/go /usr/local/go
+
+# Create an unprivileged user (no sudo) matching typical host UID 1000
+ARG USERNAME=dev
+ARG USER_UID=1000
+ARG USER_GID=1000
+RUN userdel -r node 2>/dev/null || true \
+    && groupadd --gid $USER_GID $USERNAME \
+    && useradd --uid $USER_UID --gid $USER_GID -m -s /bin/bash $USERNAME \
+    && mkdir -p /vscode /workspace \
+    && chown -R $USER_UID:$USER_GID /vscode /workspace
+
+# Playwright Chromium system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libglib2.0-0 \
+    libnss3 \
+    libnspr4 \
+    libdbus-1-3 \
+    libatk1.0-0 \
+    libatk-bridge2.0-0 \
+    libcups2 \
+    libdrm2 \
+    libxkbcommon0 \
+    libatspi2.0-0 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxfixes3 \
+    libxrandr2 \
+    libgbm1 \
+    libasound2 \
+    libpango-1.0-0 \
+    libcairo2 \
+    fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+USER $USERNAME
+WORKDIR /home/$USERNAME
+
+# Set PATH for Go, Go binaries, and user-local tools (rtk / gortex / varlock)
+ENV GOPATH="/home/${USERNAME}/go"
+ENV PATH="/home/${USERNAME}/.local/bin:/usr/local/go/bin:${GOPATH}/bin:${PATH}"
+ENV GORTEX_DAEMON_SOCKET="/home/${USERNAME}/.gortex/cache/daemon.sock"
+
+# Pinned, SHA256-verified release downloads (no pipe-to-shell installers)
+ARG TARGETARCH
+RUN set -eu \
+    && mkdir -p "/home/${USERNAME}/.local/bin" \
+    && arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "$arch" in \
+        amd64) \
+          RTK_ASSET="rtk-x86_64-unknown-linux-musl.tar.gz"; RTK_SHA="de84bd34266d0bcf78b7a33c94e603611ad29df3eacf8cc24cec411466d141c9"; \
+          GORTEX_ASSET="gortex_linux_amd64.tar.gz"; GORTEX_SHA="b7afa946a6411108de6edcc61a614b93078d8aa1a891c6582d90a69b4e391ff9"; \
+          VARLOCK_ASSET="varlock-linux-x64.tar.gz"; VARLOCK_SHA="8800bc47a14b7e4372295ff079b943ee73c5ff95da48be1b08afdcb9b6ceba03"; \
+          ;; \
+        arm64) \
+          RTK_ASSET="rtk-aarch64-unknown-linux-musl.tar.gz"; RTK_SHA="ecea6d948997175637c118f5a083353276cd7f5e9e83b14bf687083121473167"; \
+          GORTEX_ASSET="gortex_linux_arm64.tar.gz"; GORTEX_SHA="a107140a50ef0e82834bca8764dc1edb61c00e8febfe884110846c12d60afdd4"; \
+          VARLOCK_ASSET="varlock-linux-arm64.tar.gz"; VARLOCK_SHA="304f51828ba941c03d24efa77c4a4bcff0998237ba67a819f27996c32d5551cd"; \
+          ;; \
+        *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
+       esac \
+    && tmpdir="$(mktemp -d)" \
+    && trap 'rm -rf "$tmpdir"' EXIT \
+    && curl -fsSL "https://github.com/rtk-ai/rtk/releases/download/v1.4.0/${RTK_ASSET}" -o "${tmpdir}/${RTK_ASSET}" \
+    && echo "${RTK_SHA}  ${tmpdir}/${RTK_ASSET}" | sha256sum -c - \
+    && tar -xzf "${tmpdir}/${RTK_ASSET}" -C "/home/${USERNAME}/.local/bin" rtk \
+    && chmod 0755 "/home/${USERNAME}/.local/bin/rtk" \
+    && curl -fsSL "https://github.com/zzet/gortex/releases/download/v0.64.14/${GORTEX_ASSET}" -o "${tmpdir}/${GORTEX_ASSET}" \
+    && echo "${GORTEX_SHA}  ${tmpdir}/${GORTEX_ASSET}" | sha256sum -c - \
+    && tar -xzf "${tmpdir}/${GORTEX_ASSET}" -C "/home/${USERNAME}/.local/bin" gortex \
+    && chmod 0755 "/home/${USERNAME}/.local/bin/gortex" \
+    && curl -fsSL "https://github.com/dmno-dev/varlock/releases/download/varlock%401.26.0/${VARLOCK_ASSET}" -o "${tmpdir}/${VARLOCK_ASSET}" \
+    && echo "${VARLOCK_SHA}  ${tmpdir}/${VARLOCK_ASSET}" | sha256sum -c - \
+    && tar -xzf "${tmpdir}/${VARLOCK_ASSET}" -C "/home/${USERNAME}/.local/bin" ./varlock ./varlock-local-encrypt \
+    && chmod 0755 "/home/${USERNAME}/.local/bin/varlock" "/home/${USERNAME}/.local/bin/varlock-local-encrypt"
+
+# Install pinned Go dev/security tools
+RUN go install github.com/go-delve/delve/cmd/dlv@v1.28.0 \
+    && go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0 \
+    && go install golang.org/x/tools/gopls@v0.25.0 \
+    && go install honnef.co/go/tools/cmd/staticcheck@v0.8.2 \
+    && go install golang.org/x/vuln/cmd/govulncheck@v1.11.0 \
+    && go clean -cache -modcache
+
+# Disable Git credential helper inside the container
+RUN git config --global credential.helper ""
+
+WORKDIR /workspace

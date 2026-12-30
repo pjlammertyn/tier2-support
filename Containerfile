@@ -12,11 +12,11 @@ RUN npm run build
 FROM docker.io/library/golang@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN go mod download && go mod verify
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY --from=web-builder /src/web/dist ./internal/console/web/dist
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/tier2-console ./cmd/tier2-console
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/tier2-console ./cmd/tier2-console
 
 # Stage 3: Minimal distroless rootless runtime
 # gcr.io/distroless/static-debian12:nonroot

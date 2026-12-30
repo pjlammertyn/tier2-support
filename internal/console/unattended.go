@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ var (
 )
 
 type grantUnlockEntry struct {
+	machineID string
 	domain    string
 	username  string
 	password  []byte
@@ -35,6 +37,7 @@ func (e *grantUnlockEntry) wipe() {
 	}
 	clear(e.password)
 	e.password = nil
+	e.machineID = ""
 	e.domain = ""
 	e.username = ""
 }
@@ -57,6 +60,9 @@ func splitWindowsUser(account string) (domain, username string) {
 	if idx := strings.Index(acct, `\`); idx >= 0 {
 		return strings.TrimSpace(acct[:idx]), strings.TrimSpace(acct[idx+1:])
 	}
+	if idx := strings.Index(acct, "@"); idx > 0 {
+		return strings.TrimSpace(acct[idx+1:]), strings.TrimSpace(acct[:idx])
+	}
 	return "", acct
 }
 
@@ -69,7 +75,7 @@ func windowsUsersMatch(a, b string) bool {
 	if !strings.EqualFold(ua, ub) {
 		return false
 	}
-	if da != "" && db != "" {
+	if da != "" || db != "" {
 		return strings.EqualFold(da, db)
 	}
 	return true
@@ -77,7 +83,7 @@ func windowsUsersMatch(a, b string) bool {
 
 func isUserSessionAllowedForGrant(approvedByUser, loggedInUser, sessionState string) bool {
 	if strings.TrimSpace(approvedByUser) == "" {
-		return true
+		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(sessionState), "no_user") || strings.TrimSpace(loggedInUser) == "" {
 		return true
@@ -85,7 +91,7 @@ func isUserSessionAllowedForGrant(approvedByUser, loggedInUser, sessionState str
 	return windowsUsersMatch(approvedByUser, loggedInUser)
 }
 
-func (v *grantUnlockVault) Store(grantID, approvedByUser, password string, expiresAt time.Time) {
+func (v *grantUnlockVault) Store(grantID, machineID, approvedByUser, password string, expiresAt time.Time) {
 	if v == nil || strings.TrimSpace(grantID) == "" || password == "" {
 		return
 	}
@@ -97,6 +103,7 @@ func (v *grantUnlockVault) Store(grantID, approvedByUser, password string, expir
 		prev.wipe()
 	}
 	v.entries[grantID] = &grantUnlockEntry{
+		machineID: strings.TrimSpace(machineID),
 		domain:    dom,
 		username:  usr,
 		password:  pwdBytes,
@@ -105,22 +112,24 @@ func (v *grantUnlockVault) Store(grantID, approvedByUser, password string, expir
 	v.mu.Unlock()
 }
 
-func (v *grantUnlockVault) Get(grantID string, now time.Time) (domain, username, password string, ok bool) {
+func (v *grantUnlockVault) Get(grantID string, now time.Time) (domain, username string, password []byte, ok bool) {
 	if v == nil || strings.TrimSpace(grantID) == "" {
-		return "", "", "", false
+		return "", "", nil, false
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	ent, exists := v.entries[grantID]
 	if !exists || ent == nil || len(ent.password) == 0 {
-		return "", "", "", false
+		return "", "", nil, false
 	}
 	if !now.UTC().Before(ent.expiresAt) {
 		ent.wipe()
 		delete(v.entries, grantID)
-		return "", "", "", false
+		return "", "", nil, false
 	}
-	return ent.domain, ent.username, string(ent.password), true
+	pwdCopy := make([]byte, len(ent.password))
+	copy(pwdCopy, ent.password)
+	return ent.domain, ent.username, pwdCopy, true
 }
 
 func (v *grantUnlockVault) Has(grantID string, now time.Time) bool {
@@ -149,6 +158,20 @@ func (v *grantUnlockVault) Clear(grantID string) {
 	if ent, ok := v.entries[grantID]; ok {
 		ent.wipe()
 		delete(v.entries, grantID)
+	}
+	v.mu.Unlock()
+}
+
+func (v *grantUnlockVault) ClearForMachine(machineID string) {
+	if v == nil || strings.TrimSpace(machineID) == "" {
+		return
+	}
+	v.mu.Lock()
+	for id, ent := range v.entries {
+		if ent != nil && ent.machineID == machineID {
+			ent.wipe()
+			delete(v.entries, id)
+		}
 	}
 	v.mu.Unlock()
 }
@@ -190,11 +213,22 @@ type UnattendedDashboardData struct {
 
 // UnattendedManager enforces unattended policy, maintenance-window lifecycle, and anti-self-approval controls.
 type UnattendedManager struct {
-	cfg     config.UnattendedConfig
-	store   *Store
-	hub     *Hub
-	relay   *Relay
-	unlocks *grantUnlockVault
+	cfg        config.UnattendedConfig
+	store      *Store
+	hub        *Hub
+	relay      *Relay
+	unlocks    *grantUnlockVault
+	machineMus sync.Map
+}
+
+func (m *UnattendedManager) lockMachine(machineID string) func() {
+	if m == nil || machineID == "" {
+		return func() {}
+	}
+	actual, _ := m.machineMus.LoadOrStore(machineID, &sync.Mutex{})
+	mu := actual.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // NewUnattendedManager constructs an UnattendedManager.
@@ -209,12 +243,12 @@ func NewUnattendedManager(cfg config.UnattendedConfig, store *Store, hub *Hub, r
 }
 
 // StoreUnlockCredential saves an optional end-user unlock password in Console RAM until expiresAt.
-func (m *UnattendedManager) StoreUnlockCredential(grantID, approvedByUser, password string, expiresAt time.Time) {
-	m.unlocks.Store(grantID, approvedByUser, password, expiresAt)
+func (m *UnattendedManager) StoreUnlockCredential(grantID, machineID, approvedByUser, password string, expiresAt time.Time) {
+	m.unlocks.Store(grantID, machineID, approvedByUser, password, expiresAt)
 }
 
-// GetUnlockCredential retrieves a valid unexpired unlock credential from Console RAM.
-func (m *UnattendedManager) GetUnlockCredential(grantID string) (domain, username, password string, ok bool) {
+// GetUnlockCredential retrieves a copied unexpired unlock credential from Console RAM; caller must clear(password).
+func (m *UnattendedManager) GetUnlockCredential(grantID string) (domain, username string, password []byte, ok bool) {
 	return m.unlocks.Get(grantID, time.Now().UTC())
 }
 
@@ -226,6 +260,11 @@ func (m *UnattendedManager) HasUnlockCredential(grantID string) bool {
 // ClearUnlockCredential scrubs any cached unlock credential for grantID from Console RAM.
 func (m *UnattendedManager) ClearUnlockCredential(grantID string) {
 	m.unlocks.Clear(grantID)
+}
+
+// ClearUnlockCredentialsForMachine scrubs all cached unlock credentials tied to machineID from Console RAM.
+func (m *UnattendedManager) ClearUnlockCredentialsForMachine(machineID string) {
+	m.unlocks.ClearForMachine(machineID)
 }
 
 // ClearAllUnlockCredentials scrubs all cached unlock credentials from Console RAM.
@@ -281,10 +320,13 @@ func (m *UnattendedManager) UpdatePredefinedPolicy(ctx context.Context, machineI
 
 // RequestMaintenanceWindow validates anti-self-approval Gate 1 and sends REQUEST_UNATTENDED_APPROVAL to the endpoint.
 func (m *UnattendedManager) RequestMaintenanceWindow(ctx context.Context, machineID, ticketRef, reason string, proposedStart, proposedEnd time.Time, actor *Identity) (UnattendedGrant, error) {
+	unlock := m.lockMachine(machineID)
+	defer unlock()
+
 	ticketRef = strings.TrimSpace(ticketRef)
 	reason = strings.TrimSpace(reason)
-	if m.cfg.RequireTicketRef && ticketRef == "" && reason == "" {
-		return UnattendedGrant{}, fmt.Errorf("either ticket_ref or reason is required")
+	if m.cfg.RequireTicketRef && ticketRef == "" {
+		return UnattendedGrant{}, fmt.Errorf("ticket_ref is required")
 	}
 	proposedStart = proposedStart.UTC()
 	proposedEnd = proposedEnd.UTC()
@@ -300,20 +342,39 @@ func (m *UnattendedManager) RequestMaintenanceWindow(ctx context.Context, machin
 	if err != nil {
 		return UnattendedGrant{}, err
 	}
+	if machine.ApprovalStatus != "approved" {
+		return UnattendedGrant{}, fmt.Errorf("endpoint is not approved")
+	}
 	if !m.hub.IsConnected(machineID) {
 		return UnattendedGrant{}, fmt.Errorf("endpoint is offline")
 	}
 
-	// Anti-Self-Approval Gate 1: zero active/pending sessions, zero active relay routes, and cooldown elapsed.
-	if err := m.checkNoActiveSessionOrCooldown(ctx, machineID); err != nil {
-		return UnattendedGrant{}, err
+	pol, err := m.store.GetEffectivePolicy(ctx, machine.GroupName)
+	if err != nil {
+		return UnattendedGrant{}, fmt.Errorf("loading effective policy: %w", err)
+	}
+	if pat := strings.TrimSpace(pol.RequireTicketRegex); pat != "" {
+		re, reErr := regexp.Compile(pat)
+		if reErr != nil {
+			return UnattendedGrant{}, fmt.Errorf("invalid policy ticket regex: %w", reErr)
+		}
+		if !re.MatchString(ticketRef) {
+			return UnattendedGrant{}, fmt.Errorf("ticket_ref does not match required policy format")
+		}
 	}
 
-	pol := m.store.GetEffectivePolicy(ctx, machine.GroupName)
-
+	// Anti-Self-Approval Gate 1 + insert inside a single transaction.
 	grantID := protocol.NewUUID()
 	now := time.Now().UTC()
-	_, err = m.store.db.ExecContext(ctx, `
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return UnattendedGrant{}, fmt.Errorf("starting transaction: %w", err)
+	}
+	if err := m.checkNoActiveSessionOrCooldownTx(ctx, tx, machineID); err != nil {
+		_ = tx.Rollback()
+		return UnattendedGrant{}, err
+	}
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO unattended_grants (
 			id, machine_id, requested_by_id, requested_by_name, ticket_ref, reason,
 			proposed_start, proposed_end, status, requested_at
@@ -322,7 +383,11 @@ func (m *UnattendedManager) RequestMaintenanceWindow(ctx context.Context, machin
 		proposedStart, proposedEnd, now,
 	)
 	if err != nil {
+		_ = tx.Rollback()
 		return UnattendedGrant{}, fmt.Errorf("creating unattended grant: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return UnattendedGrant{}, fmt.Errorf("committing unattended grant: %w", err)
 	}
 
 	cmd := protocol.RequestUnattendedApprovalCommand{
@@ -355,9 +420,11 @@ func (m *UnattendedManager) RequestMaintenanceWindow(ctx context.Context, machin
 	return grant, err
 }
 
-func (m *UnattendedManager) checkNoActiveSessionOrCooldown(ctx context.Context, machineID string) error {
+func (m *UnattendedManager) checkNoActiveSessionOrCooldownTx(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, machineID string) error {
 	var activeCount int
-	err := m.store.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sessions
 		WHERE machine_id = ? AND status IN ('requested', 'awaiting_consent', 'active')`,
 		machineID).Scan(&activeCount)
@@ -374,7 +441,7 @@ func (m *UnattendedManager) checkNoActiveSessionOrCooldown(ctx context.Context, 
 	if m.cfg.PostSessionCooldownSeconds > 0 {
 		cooldownCutoff := time.Now().UTC().Add(-time.Duration(m.cfg.PostSessionCooldownSeconds) * time.Second)
 		var recentCount int
-		err = m.store.db.QueryRowContext(ctx, `
+		err = q.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM sessions
 			WHERE machine_id = ? AND ended_at IS NOT NULL AND ended_at > ?`,
 			machineID, cooldownCutoff).Scan(&recentCount)
@@ -390,6 +457,8 @@ func (m *UnattendedManager) checkNoActiveSessionOrCooldown(ctx context.Context, 
 
 // HandleApprovalResult validates Gate 2 overlap and window bounds when UNATTENDED_APPROVAL_RESULT arrives.
 func (m *UnattendedManager) HandleApprovalResult(ctx context.Context, machineID string, ev protocol.UnattendedApprovalResultEvent) error {
+	unlock := m.lockMachine(machineID)
+	defer unlock()
 	defer func() {
 		ev.UnlockPassword = ""
 	}()
@@ -402,30 +471,44 @@ func (m *UnattendedManager) HandleApprovalResult(ctx context.Context, machineID 
 	}
 
 	now := time.Now().UTC()
-	if !ev.Granted {
-		_, err = m.store.db.ExecContext(ctx, `
+	if !ev.Granted || strings.TrimSpace(ev.ApprovedByUser) == "" {
+		reason := ev.Reason
+		if ev.Granted && strings.TrimSpace(ev.ApprovedByUser) == "" {
+			reason = "missing_approving_user"
+		}
+		res, err := m.store.db.ExecContext(ctx, `
 			UPDATE unattended_grants
 			SET status = 'denied', approved_by_user = ?, responded_at = ?, revoke_reason = ?
-			WHERE id = ?`,
-			ev.ApprovedByUser, now, ev.Reason, ev.GrantID,
+			WHERE id = ? AND status = 'pending_user_approval'`,
+			ev.ApprovedByUser, now, reason, ev.GrantID,
 		)
 		if err != nil {
 			return err
 		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return nil
+		}
 		_, _ = m.store.AppendAudit(ctx, defaultString(ev.ApprovedByUser, "endpoint-user"), "endpoint", "UNATTENDED_GRANT_DENIED", machineID, grant.TicketRef, map[string]any{
 			"grant_id": ev.GrantID,
-			"reason":   ev.Reason,
+			"reason":   reason,
 		})
 		if updated, err := m.GetGrant(ctx, ev.GrantID); err == nil {
 			m.hub.BroadcastUI("UNATTENDED_GRANT_UPDATED", updated)
 		}
+		if ev.Granted {
+			return fmt.Errorf("approved_by_user is required")
+		}
 		return nil
 	}
 
-	// Anti-Self-Approval Gate 2: verify zero sessions overlapped [requested_at - cooldown, NOW()].
+	// Anti-Self-Approval Gate 2 + status transition inside a single transaction.
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
 	windowStart := grant.RequestedAt.UTC().Add(-time.Duration(m.cfg.PostSessionCooldownSeconds) * time.Second)
 	var overlapCount int
-	err = m.store.db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sessions
 		WHERE machine_id = ?
 			AND (
@@ -435,15 +518,22 @@ func (m *UnattendedManager) HandleApprovalResult(ctx context.Context, machineID 
 			)`,
 		machineID, windowStart, windowStart).Scan(&overlapCount)
 	if err != nil {
+		_ = tx.Rollback()
 		return fmt.Errorf("verifying session overlap: %w", err)
 	}
 	if overlapCount > 0 || (m.relay != nil && m.relay.HasActiveMachineRoute(machineID)) {
-		_, _ = m.store.db.ExecContext(ctx, `
+		res, _ := tx.ExecContext(ctx, `
 			UPDATE unattended_grants
 			SET status = 'blocked_conflict', responded_at = ?, revoke_reason = 'self_approval_overlap_detected'
-			WHERE id = ?`,
+			WHERE id = ? AND status = 'pending_user_approval'`,
 			now, ev.GrantID,
 		)
+		_ = tx.Commit()
+		if res != nil {
+			if n, _ := res.RowsAffected(); n != 1 {
+				return nil
+			}
+		}
 		_, _ = m.store.AppendAudit(ctx, grant.RequestedByID, "system", "UNATTENDED_SELF_APPROVAL_BLOCKED", machineID, grant.TicketRef, map[string]any{
 			"grant_id":         ev.GrantID,
 			"approved_by_user": ev.ApprovedByUser,
@@ -466,12 +556,18 @@ func (m *UnattendedManager) HandleApprovalResult(ctx context.Context, machineID 
 
 	maxDur := time.Duration(m.cfg.MaxUserWindowHours) * time.Hour
 	if !appEnd.After(appStart) || appEnd.Sub(appStart) > maxDur {
-		_, _ = m.store.db.ExecContext(ctx, `
+		res, _ := tx.ExecContext(ctx, `
 			UPDATE unattended_grants
 			SET status = 'denied', responded_at = ?, revoke_reason = 'invalid_window_bounds'
-			WHERE id = ?`,
+			WHERE id = ? AND status = 'pending_user_approval'`,
 			now, ev.GrantID,
 		)
+		_ = tx.Commit()
+		if res != nil {
+			if n, _ := res.RowsAffected(); n != 1 {
+				return nil
+			}
+		}
 		_, _ = m.store.AppendAudit(ctx, "system", "system", "UNATTENDED_GRANT_DENIED", machineID, grant.TicketRef, map[string]any{
 			"grant_id": ev.GrantID,
 			"reason":   "invalid_window_bounds",
@@ -483,7 +579,7 @@ func (m *UnattendedManager) HandleApprovalResult(ctx context.Context, machineID 
 	}
 
 	userAdjusted := ev.UserAdjusted || !appStart.Equal(grant.ProposedStart) || !appEnd.Equal(grant.ProposedEnd)
-	_, err = m.store.db.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE unattended_grants
 		SET status = 'approved',
 			approved_start = ?,
@@ -491,19 +587,25 @@ func (m *UnattendedManager) HandleApprovalResult(ctx context.Context, machineID 
 			user_adjusted = ?,
 			approved_by_user = ?,
 			responded_at = ?
-		WHERE id = ?`,
+		WHERE id = ? AND status = 'pending_user_approval'`,
 		appStart, appEnd, boolToInt(userAdjusted), ev.ApprovedByUser, now, ev.GrantID,
 	)
 	if err != nil {
+		_ = tx.Rollback()
 		return fmt.Errorf("persisting approved unattended grant: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return nil
 	}
 
 	unlockStored := false
 	if ev.UnlockPassword != "" {
 		if machine, mErr := m.store.GetMachine(ctx, machineID); mErr == nil {
-			pol := m.store.GetEffectivePolicy(ctx, machine.GroupName)
-			if pol.AllowUnattendedUserUnlock {
-				m.StoreUnlockCredential(ev.GrantID, ev.ApprovedByUser, ev.UnlockPassword, appEnd)
+			if pol, pErr := m.store.GetEffectivePolicy(ctx, machine.GroupName); pErr == nil && pol.AllowUnattendedUserUnlock {
+				m.StoreUnlockCredential(ev.GrantID, machineID, ev.ApprovedByUser, ev.UnlockPassword, appEnd)
 				unlockStored = true
 			}
 		}
@@ -528,6 +630,9 @@ func (m *UnattendedManager) HandleApprovalResult(ctx context.Context, machineID 
 
 // BlockPendingGrantsOnAttendedStart cancels any open unattended approval prompt when an attended session starts.
 func (m *UnattendedManager) BlockPendingGrantsOnAttendedStart(ctx context.Context, machineID string) {
+	unlock := m.lockMachine(machineID)
+	defer unlock()
+
 	rows, err := m.store.db.QueryContext(ctx, `
 		SELECT id, ticket_ref FROM unattended_grants
 		WHERE machine_id = ? AND status = 'pending_user_approval'`, machineID)
@@ -548,10 +653,16 @@ func (m *UnattendedManager) BlockPendingGrantsOnAttendedStart(ctx context.Contex
 
 	now := time.Now().UTC()
 	for _, p := range items {
-		_, _ = m.store.db.ExecContext(ctx, `
+		res, err := m.store.db.ExecContext(ctx, `
 			UPDATE unattended_grants
 			SET status = 'blocked_conflict', responded_at = ?, revoke_reason = 'attended_session_started'
-			WHERE id = ?`, now, p.id)
+			WHERE id = ? AND status = 'pending_user_approval'`, now, p.id)
+		if err != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			continue
+		}
 		_ = m.hub.SendCommand(machineID, protocol.MsgCancelUnattendedApproval, p.id, protocol.CancelUnattendedApprovalCommand{
 			GrantID: p.id,
 			Reason:  "attended_session_started",
@@ -621,16 +732,21 @@ func (m *UnattendedManager) RevokeGrant(ctx context.Context, grantID, reason str
 	if grant.Status != "pending_user_approval" && grant.Status != "approved" {
 		return grant, nil
 	}
+	unlock := m.lockMachine(grant.MachineID)
+	defer unlock()
 
 	now := time.Now().UTC()
-	_, err = m.store.db.ExecContext(ctx, `
+	res, err := m.store.db.ExecContext(ctx, `
 		UPDATE unattended_grants
 		SET status = 'revoked', revoked_by = ?, revoked_at = ?, revoke_reason = ?
-		WHERE id = ?`,
+		WHERE id = ? AND status IN ('pending_user_approval', 'approved')`,
 		actor.Subject, now, strings.TrimSpace(reason), grantID,
 	)
 	if err != nil {
 		return UnattendedGrant{}, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return m.GetGrant(ctx, grantID)
 	}
 	m.ClearUnlockCredential(grantID)
 
@@ -730,8 +846,16 @@ func (m *UnattendedManager) ReapExpired(ctx context.Context) {
 		}
 		_ = rows.Close()
 		for _, g := range expired {
+			unlock := m.lockMachine(g.machineID)
+			res, err := m.store.db.ExecContext(ctx, "UPDATE unattended_grants SET status = 'expired' WHERE id = ? AND status = 'approved'", g.id)
+			unlock()
+			if err != nil {
+				continue
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				continue
+			}
 			m.ClearUnlockCredential(g.id)
-			_, _ = m.store.db.ExecContext(ctx, "UPDATE unattended_grants SET status = 'expired' WHERE id = ?", g.id)
 			_, _ = m.store.AppendAudit(ctx, "system", "system", "UNATTENDED_GRANT_EXPIRED", g.machineID, g.ticketRef, map[string]string{
 				"grant_id": g.id,
 			})
@@ -756,7 +880,15 @@ func (m *UnattendedManager) ReapExpired(ctx context.Context) {
 		}
 		_ = pRows.Close()
 		for _, item := range ids {
-			_, _ = m.store.db.ExecContext(ctx, "UPDATE unattended_grants SET status = 'expired', responded_at = ? WHERE id = ?", now, item[0])
+			unlock := m.lockMachine(item[1])
+			res, err := m.store.db.ExecContext(ctx, "UPDATE unattended_grants SET status = 'expired', responded_at = ? WHERE id = ? AND status = 'pending_user_approval'", now, item[0])
+			unlock()
+			if err != nil {
+				continue
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				continue
+			}
 			_, _ = m.store.AppendAudit(ctx, "system", "system", "UNATTENDED_GRANT_EXPIRED", item[1], item[2], map[string]string{
 				"grant_id": item[0],
 				"reason":   "approval_timeout",

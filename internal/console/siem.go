@@ -7,11 +7,15 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"tier2-support/internal/config"
 )
@@ -37,7 +41,11 @@ func NewSIEMForwarder(cfg config.SIEMConfig) (*SIEMForwarder, error) {
 			}
 		} else {
 			pool := x509.NewCertPool()
-			if pool.AppendCertsFromPEM(pemBytes) {
+			if !pool.AppendCertsFromPEM(pemBytes) {
+				if cfg.Enabled {
+					return nil, fmt.Errorf("SIEM CA cert %q contains no valid PEM certificates", cfg.CACertPath)
+				}
+			} else {
 				tlsCfg.RootCAs = pool
 			}
 		}
@@ -50,6 +58,9 @@ func NewSIEMForwarder(cfg config.SIEMConfig) (*SIEMForwarder, error) {
 		client: &http.Client{
 			Timeout:   5 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		ch:     make(chan AuditLogEntry, 1024),
 		cancel: cancel,
@@ -107,20 +118,26 @@ func (s *SIEMForwarder) deliver(ctx context.Context, entry AuditLogEntry) error 
 	case "webhook-json":
 		return s.deliverWebhook(ctx, entry)
 	default:
-		return s.deliverSyslogTLS(entry)
+		return s.deliverSyslogTLS(ctx, entry)
 	}
 }
 
 func (s *SIEMForwarder) deliverWebhook(ctx context.Context, entry AuditLogEntry) error {
+	u, err := url.Parse(strings.TrimSpace(s.cfg.Endpoint))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid SIEM webhook endpoint")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		host := strings.ToLower(u.Hostname())
+		if !strings.EqualFold(u.Scheme, "http") || (host != "localhost" && host != "127.0.0.1" && host != "::1") {
+			return fmt.Errorf("SIEM webhook endpoint must use https://")
+		}
+	}
 	body, err := json.Marshal(entry)
 	if err != nil {
 		return err
 	}
-	endpoint := s.cfg.Endpoint
-	if !strings.HasPrefix(endpoint, "https://") && !strings.HasPrefix(endpoint, "http://") {
-		endpoint = "https://" + endpoint
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -129,12 +146,17 @@ func (s *SIEMForwarder) deliverWebhook(ctx context.Context, entry AuditLogEntry)
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	return nil
 }
 
-func (s *SIEMForwarder) deliverSyslogTLS(entry AuditLogEntry) error {
-	conn, err := tls.Dial("tcp", s.cfg.Endpoint, s.tlsConfig)
+func (s *SIEMForwarder) deliverSyslogTLS(ctx context.Context, entry AuditLogEntry) error {
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+		Config:    s.tlsConfig,
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", s.cfg.Endpoint)
 	if err != nil {
 		return err
 	}
@@ -143,11 +165,35 @@ func (s *SIEMForwarder) deliverSyslogTLS(entry AuditLogEntry) error {
 
 	sev := syslogSeverity(entry.Action)
 	pri := 13*8 + sev // facility=log-audit(13)
-	payload, _ := json.Marshal(entry)
-	msg := fmt.Sprintf("<%d>1 %s tier2-console tier2-support - %s - %s", pri, entry.Timestamp, entry.Action, string(payload))
+	payloadBytes, _ := json.Marshal(entry)
+	payload := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, string(payloadBytes))
+	msgID := sanitizeSyslogMsgID(entry.Action)
+	msg := fmt.Sprintf("<%d>1 %s tier2-console tier2-support - %s - %s", pri, entry.Timestamp, msgID, payload)
 	framed := fmt.Sprintf("%d %s", len(msg), msg)
 	_, err = conn.Write([]byte(framed))
 	return err
+}
+
+func sanitizeSyslogMsgID(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' {
+			b.WriteRune(r)
+			if b.Len() >= 32 {
+				break
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return "AUDIT"
+	}
+	return b.String()
 }
 
 func syslogSeverity(action string) int {

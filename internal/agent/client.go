@@ -658,6 +658,13 @@ func (a *Agent) handleIncomingStream(ctx context.Context, stream net.Conn) {
 		}
 	}
 
+	a.mu.Lock()
+	hasActiveSession := a.activeSession != nil
+	a.mu.Unlock()
+	if !hasActiveSession {
+		_ = stream.Close()
+		return
+	}
 	a.relay.SpliceLoopbackHTTP(&prefixConn{Conn: stream, buf: hdr[:n]})
 }
 
@@ -673,30 +680,35 @@ func shouldUseSystemContextForUnattended(user, sessionState string) bool {
 	}
 }
 
+func splitWindowsUser(account string) (domain, username string) {
+	acct := strings.TrimSpace(account)
+	if idx := strings.IndexAny(acct, `\/`); idx >= 0 {
+		return strings.TrimSpace(acct[:idx]), strings.TrimSpace(acct[idx+1:])
+	}
+	if idx := strings.IndexByte(acct, '@'); idx > 0 {
+		return strings.TrimSpace(acct[idx+1:]), strings.TrimSpace(acct[:idx])
+	}
+	return "", acct
+}
+
 func windowsUsersMatch(a, b string) bool {
-	na := strings.TrimSpace(a)
-	nb := strings.TrimSpace(b)
-	if na == "" || nb == "" {
+	da, ua := splitWindowsUser(a)
+	db, ub := splitWindowsUser(b)
+	if ua == "" || ub == "" {
 		return false
 	}
-	if strings.EqualFold(na, nb) {
-		return true
+	if !strings.EqualFold(ua, ub) {
+		return false
 	}
-	shortName := func(v string) string {
-		if idx := strings.LastIndexAny(v, `\/`); idx >= 0 {
-			return v[idx+1:]
-		}
-		if idx := strings.IndexByte(v, '@'); idx >= 0 {
-			return v[:idx]
-		}
-		return v
+	if da != "" || db != "" {
+		return strings.EqualFold(da, db)
 	}
-	return strings.EqualFold(shortName(na), shortName(nb))
+	return true
 }
 
 func isUserSessionAllowedForGrant(approvedByUser, activeUser, activeState string) bool {
 	if strings.TrimSpace(approvedByUser) == "" {
-		return true
+		return false
 	}
 	state := strings.ToLower(strings.TrimSpace(activeState))
 	user := strings.TrimSpace(activeUser)
@@ -778,6 +790,7 @@ func (a *Agent) handleStartSession(ctx context.Context, reqID string, cmd protoc
 	}
 
 	if a.cfg.TailRemote.BinPath != "" {
+		a.relay.SetExpectedTailRemotePath(a.cfg.TailRemote.BinPath)
 		if fwErr := a.platform.EnsureTailRemoteFirewallBlock(a.cfg.TailRemote.BinPath); fwErr != nil {
 			slog.Warn("failed ensuring TailRemote inbound firewall block rule", "bin_path", a.cfg.TailRemote.BinPath, "error", fwErr)
 		}
@@ -787,10 +800,17 @@ func (a *Agent) handleStartSession(ctx context.Context, reqID string, cmd protoc
 	}
 
 	if !unattended {
-		// Prepare loopback config and ephemeral token concurrently while the user reads the consent prompt.
-		// When AllowRemoteUACControl is enabled by policy, launch tailremote.exe in the active console session
-		// as SYSTEM so Secure Desktop UAC prompts (WinSta0\Winlogon / consent.exe) can be viewed and controlled;
-		// fall back to standard user context if SYSTEM session launch fails (e.g. non-SYSTEM dev host).
+		granted, reason, err := a.platform.PromptAttendedConsent(cmd.TechnicianName, cmd.TicketRef, cmd.Reason, consentTimeout)
+		slog.Debug("agent consent dialog finished", "session_id", cmd.SessionID, "granted", granted && err == nil, "reason", reason, "error", err)
+		a.sendEvent(protocol.MsgConsentResult, reqID, protocol.ConsentResultEvent{
+			SessionID: cmd.SessionID,
+			Granted:   granted && err == nil,
+			Reason:    reason,
+		})
+		if err != nil || !granted {
+			return
+		}
+		// Only enable direct loopback and rotate TailRemote token after explicit user consent.
 		prepCh = make(chan prepResult, 1)
 		go func() {
 			wantSys := cmd.AllowRemoteUACControl
@@ -816,18 +836,6 @@ func (a *Agent) handleStartSession(ctx context.Context, reqID string, cmd protoc
 			}
 			prepCh <- prepResult{token: tok, usedSys: wantSys}
 		}()
-
-		granted, reason, err := a.platform.PromptAttendedConsent(cmd.TechnicianName, cmd.TicketRef, cmd.Reason, consentTimeout)
-		slog.Debug("agent consent dialog finished", "session_id", cmd.SessionID, "granted", granted && err == nil, "reason", reason, "error", err)
-		a.sendEvent(protocol.MsgConsentResult, reqID, protocol.ConsentResultEvent{
-			SessionID: cmd.SessionID,
-			Granted:   granted && err == nil,
-			Reason:    reason,
-		})
-		if err != nil || !granted {
-			<-prepCh
-			return
-		}
 	}
 
 	var ephemeralTok string
@@ -1109,8 +1117,9 @@ func (a *Agent) handleServerDisconnect(notifyUser bool) {
 	}
 }
 
-// TerminateAttendedOnLockOrLogoff stops active attended sessions, elevated GUI apps, and staged UAC credentials when the Windows desktop locks or logs off.
+// TerminateAttendedOnLockOrLogoff stops active attended sessions, managed terminals, elevated GUI apps, and staged UAC credentials when the Windows desktop locks or logs off.
 func (a *Agent) TerminateAttendedOnLockOrLogoff() {
+	a.killAllTerminals()
 	a.killAllElevatedApps()
 	a.cancelStagedUAC()
 	a.mu.Lock()
@@ -1123,6 +1132,9 @@ func (a *Agent) TerminateAttendedOnLockOrLogoff() {
 
 func (a *Agent) checkUnattendedPreDisplayGateLocked() bool {
 	if a.activeSession != nil || a.sessionStarting || a.unattendedPromptOpen {
+		return false
+	}
+	if len(a.activeTerminals) > 0 || len(a.activeElevatedApps) > 0 {
 		return false
 	}
 	if a.platform.IsTailRemoteRunning() || a.relay.HasActiveRelay() {
@@ -1173,7 +1185,10 @@ func (a *Agent) handleRequestUnattendedApproval(ctx context.Context, reqID strin
 			case <-promptCtx.Done():
 				return
 			case <-ticker.C:
-				if a.platform.IsTailRemoteRunning() || a.relay.HasActiveRelay() {
+				a.mu.Lock()
+				hasTools := len(a.activeTerminals) > 0 || len(a.activeElevatedApps) > 0
+				a.mu.Unlock()
+				if hasTools || a.platform.IsTailRemoteRunning() || a.relay.HasActiveRelay() {
 					promptCancel()
 					return
 				}
@@ -1207,7 +1222,9 @@ func (a *Agent) handleRequestUnattendedApproval(ctx context.Context, reqID strin
 	// Layer 3: Atomic Confirm Gate under mutex before returning granted=true.
 	a.mu.Lock()
 	cancelled := promptCtx.Err() != nil
-	stillSafe := a.activeSession == nil && !a.sessionStarting && !a.platform.IsTailRemoteRunning() && !a.relay.HasActiveRelay()
+	stillSafe := a.activeSession == nil && !a.sessionStarting &&
+		len(a.activeTerminals) == 0 && len(a.activeElevatedApps) == 0 &&
+		!a.platform.IsTailRemoteRunning() && !a.relay.HasActiveRelay()
 	cooldown := time.Duration(a.cfg.Policy.UnattendedPostSessionCooldownSeconds) * time.Second
 	if cooldown > 0 && !a.lastSessionEndedAt.IsZero() && time.Since(a.lastSessionEndedAt) < cooldown {
 		stillSafe = false
@@ -1229,12 +1246,39 @@ func (a *Agent) handleRequestUnattendedApproval(ctx context.Context, reqID strin
 		return
 	}
 
+	consoleUser, _ := a.platform.GetActiveConsoleUser()
+	approvedBy := strings.TrimSpace(consoleUser)
+	if approvedBy == "" {
+		approvedBy = strings.TrimSpace(decision.ApprovedByUser)
+	}
+	if approvedBy == "" {
+		decision.UnlockPassword = ""
+		a.sendEvent(protocol.MsgUnattendedApprovalResult, reqID, protocol.UnattendedApprovalResultEvent{
+			GrantID: cmd.GrantID,
+			Granted: false,
+			Reason:  "missing_approving_user",
+		})
+		return
+	}
+
 	appStart := decision.ApprovedStart.UTC()
 	appEnd := decision.ApprovedEnd.UTC()
+	maxDur := time.Duration(maxHours) * time.Hour
+	if !appEnd.After(appStart) || appEnd.Sub(appStart) > maxDur {
+		decision.UnlockPassword = ""
+		a.sendEvent(protocol.MsgUnattendedApprovalResult, reqID, protocol.UnattendedApprovalResultEvent{
+			GrantID:        cmd.GrantID,
+			Granted:        false,
+			ApprovedByUser: approvedBy,
+			Reason:         "invalid_window_bounds",
+		})
+		return
+	}
+
 	a.sendEvent(protocol.MsgUnattendedApprovalResult, reqID, protocol.UnattendedApprovalResultEvent{
 		GrantID:        cmd.GrantID,
 		Granted:        true,
-		ApprovedByUser: decision.ApprovedByUser,
+		ApprovedByUser: approvedBy,
 		ApprovedStart:  &appStart,
 		ApprovedEnd:    &appEnd,
 		UserAdjusted:   decision.UserAdjusted,

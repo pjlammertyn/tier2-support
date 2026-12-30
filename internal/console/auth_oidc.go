@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,9 @@ import (
 
 	"tier2-support/internal/config"
 )
+
+const oidcStateCookieName = "tier2_oidc_state"
+const maxOIDCPendingStates = 4096
 
 type oidcPendingState struct {
 	Verifier  string
@@ -83,12 +87,35 @@ func (a *OIDCAuthenticator) HandleLogin(w http.ResponseWriter, r *http.Request) 
 
 	a.mu.Lock()
 	a.prunePendingLocked()
+	if len(a.pending) >= maxOIDCPendingStates {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range a.pending {
+			if oldestKey == "" || v.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.ExpiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(a.pending, oldestKey)
+		}
+	}
 	a.pending[state] = oidcPendingState{
 		Verifier:  verifier,
 		Nonce:     nonce,
 		ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
 	}
 	a.mu.Unlock()
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookieName,
+		Value:    state,
+		Path:     "/auth/oidc/callback",
+		MaxAge:   600,
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
 
 	authURL := a.oauthCfg.AuthCodeURL(
 		state,
@@ -107,6 +134,24 @@ func (a *OIDCAuthenticator) HandleCallback(w http.ResponseWriter, r *http.Reques
 	}
 	state := r.URL.Query().Get("state")
 	code := r.URL.Query().Get("code")
+	stateCookie, cookieErr := r.Cookie(oidcStateCookieName)
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookieName,
+		Value:    "",
+		Path:     "/auth/oidc/callback",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	if cookieErr != nil || state == "" || subtle.ConstantTimeCompare([]byte(state), []byte(stateCookie.Value)) != 1 {
+		_, _ = a.store.AppendAudit(r.Context(), "unknown", "unknown", "AUTH_FAIL", "", "", map[string]string{
+			"provider": "oidc",
+			"reason":   "state_cookie_mismatch",
+		})
+		writeJSONError(w, http.StatusUnauthorized, "ERR_OIDC_STATE", "invalid or unbound OIDC state")
+		return
+	}
 
 	a.mu.Lock()
 	st, ok := a.pending[state]

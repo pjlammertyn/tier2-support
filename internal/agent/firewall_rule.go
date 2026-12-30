@@ -159,7 +159,8 @@ func sanitizeNetshArg(v string) string {
 	v = strings.ReplaceAll(v, `"`, "")
 	v = strings.ReplaceAll(v, "\r", "")
 	v = strings.ReplaceAll(v, "\n", "")
-	return strings.TrimSpace(v)
+	v = strings.TrimSpace(v)
+	return strings.TrimRight(v, `\`)
 }
 
 // buildNetshDeleteRuleCmdLine constructs a netsh advfirewall command line with value-only quoting

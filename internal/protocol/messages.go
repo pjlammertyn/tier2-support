@@ -423,15 +423,16 @@ type FileEntry struct {
 
 // FileTransferRequest is sent on a T2FS yamux stream before any raw binary payload.
 type FileTransferRequest struct {
-	Op             string          `json:"op"` // list | mkdir | download | upload
-	Path           string          `json:"path,omitempty"`
-	DestDir        string          `json:"dest_dir,omitempty"`
-	Filename       string          `json:"filename,omitempty"`
-	Size           int64           `json:"size,omitempty"`
-	ExpectedSHA256 string          `json:"expected_sha256,omitempty"`
-	MaxBytes       int64           `json:"max_bytes,omitempty"`
-	Overwrite      bool            `json:"overwrite,omitempty"`
-	Credentials    *PAMCredentials `json:"credentials,omitempty"`
+	Op              string          `json:"op"` // list | mkdir | download | upload
+	Path            string          `json:"path,omitempty"`
+	DestDir         string          `json:"dest_dir,omitempty"`
+	Filename        string          `json:"filename,omitempty"`
+	Size            int64           `json:"size,omitempty"`
+	ExpectedSHA256  string          `json:"expected_sha256,omitempty"`
+	MaxBytes        int64           `json:"max_bytes,omitempty"`
+	Overwrite       bool            `json:"overwrite,omitempty"`
+	UserContextOnly bool            `json:"user_context_only,omitempty"`
+	Credentials     *PAMCredentials `json:"credentials,omitempty"`
 }
 
 // FileTransferResponse is returned on a T2FS yamux stream prior to any downloaded file bytes.
@@ -490,6 +491,7 @@ type UACInjectionRequest struct {
 	TypeMode     string          `json:"type_mode,omitempty"`
 	AllowLogonUI bool            `json:"allow_logon_ui,omitempty"`
 	LogonUIOnly  bool            `json:"logon_ui_only,omitempty"`
+	ExpectedUser string          `json:"expected_user,omitempty"`
 	TTLSeconds   int             `json:"ttl_seconds,omitempty"`
 	TicketRef    string          `json:"ticket_ref,omitempty"`
 	Actor        string          `json:"actor,omitempty"`

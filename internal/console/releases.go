@@ -11,11 +11,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"tier2-support/internal/protocol"
 )
+
+var thumbprintHexRe = regexp.MustCompile(`^(?:[0-9A-F]{40}|[0-9A-F]{64})$`)
 
 // ReleaseManager handles signed binary uploads, canary/stable promotion, and mTLS agent downloads.
 type ReleaseManager struct {
@@ -71,8 +74,8 @@ func (rm *ReleaseManager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	thumbprint := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(r.FormValue("signer_thumbprint")), ":", ""))
-	if thumbprint == "" {
-		writeJSONError(w, http.StatusBadRequest, "ERR_MISSING_THUMBPRINT", "signer_thumbprint is required")
+	if !thumbprintHexRe.MatchString(thumbprint) {
+		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_THUMBPRINT", "signer_thumbprint must be a 40-char SHA-1 or 64-char SHA-256 hex digest")
 		return
 	}
 	isTarget := r.FormValue("is_target") == "true" || r.FormValue("is_target") == "1"
@@ -88,7 +91,7 @@ func (rm *ReleaseManager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	fileName := fmt.Sprintf("%s-%s-%s.exe", component, version, releaseID)
 	destPath := filepath.Join(rm.releasesDir, fileName)
 
-	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "ERR_DISK_WRITE", "failed to store release binary")
 		return
@@ -104,11 +107,23 @@ func (rm *ReleaseManager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	digest := hex.EncodeToString(hasher.Sum(nil))
 
+	tx, err := rm.store.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		_ = os.Remove(destPath)
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed starting release transaction")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	if isTarget {
-		_, _ = rm.store.db.ExecContext(r.Context(), "UPDATE releases SET is_target = 0 WHERE component = ? AND channel = ?", component, channel)
+		if _, err := tx.ExecContext(r.Context(), "UPDATE releases SET is_target = 0 WHERE component = ? AND channel = ?", component, channel); err != nil {
+			_ = os.Remove(destPath)
+			writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed updating target release")
+			return
+		}
 	}
 
-	_, err = rm.store.db.ExecContext(r.Context(), `
+	_, err = tx.ExecContext(r.Context(), `
 		INSERT INTO releases (
 			id, component, version, channel, sha256, signer_thumbprint, file_path, file_size_bytes, is_target, uploaded_by
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -117,6 +132,11 @@ func (rm *ReleaseManager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		_ = os.Remove(destPath)
 		writeJSONError(w, http.StatusConflict, "ERR_RELEASE_EXISTS", "failed to record release (duplicate component/version)")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		_ = os.Remove(destPath)
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed committing release record")
 		return
 	}
 
@@ -182,8 +202,17 @@ func (rm *ReleaseManager) HandleAgentDownload(w http.ResponseWriter, r *http.Req
 	leaf := r.TLS.PeerCertificates[0]
 	sum := sha256.Sum256(leaf.Raw)
 	fp := hex.EncodeToString(sum[:])
-	if _, err := rm.store.GetMachineByCertFingerprint(r.Context(), fp); err != nil {
+	machine, err := rm.store.GetMachineByCertFingerprint(r.Context(), fp)
+	if err != nil {
 		writeJSONError(w, http.StatusForbidden, "ERR_UNKNOWN_AGENT", "unknown agent certificate")
+		return
+	}
+	if machine.ApprovalStatus != "approved" {
+		_, _ = rm.store.AppendAudit(r.Context(), machine.Hostname, "agent", "AUTH_FAIL", machine.ID, "", map[string]string{
+			"reason":          "release_download_unapproved_or_revoked",
+			"approval_status": machine.ApprovalStatus,
+		})
+		writeJSONError(w, http.StatusForbidden, "ERR_DEVICE_NOT_APPROVED", "device is not approved to download releases")
 		return
 	}
 

@@ -29,8 +29,17 @@ type RelayClient struct {
 	fallbackTarget *net.UDPAddr
 	lockedTarget   *net.UDPAddr
 
-	activeWS      atomic.Int32
-	lastMediaNano atomic.Int64
+	activeWS        atomic.Int32
+	lastMediaNano   atomic.Int64
+	outboundSeq     atomic.Uint64
+	expectedBinPath string
+}
+
+// SetExpectedTailRemotePath configures the verified tailremote.exe image path used to validate UDP relay targets.
+func (r *RelayClient) SetExpectedTailRemotePath(binPath string) {
+	r.mu.Lock()
+	r.expectedBinPath = strings.TrimSpace(binPath)
+	r.mu.Unlock()
 }
 
 // NewRelayClient creates a RelayClient.
@@ -142,6 +151,9 @@ func (r *RelayClient) spliceWithWSTracking(stream, localConn net.Conn) {
 
 // StartUDPRelay opens outbound UDP to consoleUDPAddr and bridges T2SP frames to 127.0.0.1:<tailRTCPort>.
 func (r *RelayClient) StartUDPRelay(parent context.Context, sessionID, hmacKeyHex, consoleUDPAddr string, tailRTCPort int) error {
+	if tailRTCPort < 1024 || tailRTCPort > 65535 {
+		return fmt.Errorf("invalid TailRTC UDP port %d", tailRTCPort)
+	}
 	localTarget := fmt.Sprintf("%s:%d", TailRemoteLoopbackHost, tailRTCPort)
 	if err := ValidateLoopbackOnlyAddress(localTarget); err != nil {
 		return err
@@ -169,7 +181,7 @@ func (r *RelayClient) StartUDPRelay(parent context.Context, sessionID, hmacKeyHe
 	if err != nil {
 		return fmt.Errorf("dialing console UDP relay: %w", err)
 	}
-	localConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	localConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		_ = consoleConn.Close()
 		return fmt.Errorf("binding local TailRTC UDP socket: %w", err)
@@ -191,6 +203,8 @@ func (r *RelayClient) startUDPRelayWithConns(
 ) {
 	r.StopUDPRelay()
 	r.lastMediaNano.Store(0)
+	r.outboundSeq.Store(0)
+	var inboundReplay protocol.ReplayWindow
 	ctx, cancel := context.WithCancel(parent)
 	r.mu.Lock()
 	r.activeCancel = cancel
@@ -253,23 +267,25 @@ func (r *RelayClient) startUDPRelayWithConns(
 			if err := frame.VerifyHMAC(hmacKey); err != nil {
 				continue
 			}
-			if len(frame.Payload) > 0 {
-				r.lastMediaNano.Store(time.Now().UnixNano())
-				r.mu.Lock()
-				locked := r.lockedTarget
-				primary := r.primaryTarget
-				fallback := r.fallbackTarget
-				r.mu.Unlock()
+			seq, media, dErr := protocol.DecodeMediaPayload(frame.Payload)
+			if dErr != nil || len(media) == 0 || !inboundReplay.Accept(seq) {
+				continue
+			}
+			r.lastMediaNano.Store(time.Now().UnixNano())
+			r.mu.Lock()
+			locked := r.lockedTarget
+			primary := r.primaryTarget
+			fallback := r.fallbackTarget
+			r.mu.Unlock()
 
-				if locked != nil {
-					_, _ = localConn.WriteToUDP(frame.Payload, locked)
-				} else {
-					if primary != nil {
-						_, _ = localConn.WriteToUDP(frame.Payload, primary)
-					}
-					if fallback != nil {
-						_, _ = localConn.WriteToUDP(frame.Payload, fallback)
-					}
+			if locked != nil {
+				_, _ = localConn.WriteToUDP(media, locked)
+			} else {
+				if primary != nil {
+					_, _ = localConn.WriteToUDP(media, primary)
+				}
+				if fallback != nil {
+					_, _ = localConn.WriteToUDP(media, fallback)
 				}
 			}
 		}
@@ -320,7 +336,9 @@ func (r *RelayClient) startUDPRelayWithConns(
 			}
 			r.lastMediaNano.Store(time.Now().UnixNano())
 
-			framed := protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, hmacKey, buf[:n])
+			seq := r.outboundSeq.Add(1)
+			wrapped := protocol.EncodeMediaPayload(seq, buf[:n])
+			framed := protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, hmacKey, wrapped)
 			_, _ = consoleConn.Write(framed)
 		}
 	}()
@@ -328,8 +346,16 @@ func (r *RelayClient) startUDPRelayWithConns(
 
 // UpdateUDPRelayTarget retargets the local TailRTC UDP forwarder to the real ephemeral port learned from SDP.
 func (r *RelayClient) UpdateUDPRelayTarget(sessionID, targetIP string, targetPort int) error {
-	if targetPort <= 0 || targetPort > 65535 {
+	if targetPort < 1024 || targetPort > 65535 {
 		return fmt.Errorf("invalid TailRTC UDP port %d", targetPort)
+	}
+	r.mu.Lock()
+	expectedBin := r.expectedBinPath
+	r.mu.Unlock()
+	if expectedBin != "" {
+		if err := verifyLoopbackUDPOwner(targetPort, expectedBin); err != nil {
+			return fmt.Errorf("TailRTC UDP target port %d rejected: %w", targetPort, err)
+		}
 	}
 	loopbackTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: targetPort}
 	var altTarget *net.UDPAddr

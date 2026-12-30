@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
@@ -387,6 +386,16 @@ func TestFileTransferEndToEndAuditSHA256AndPolicy(t *testing.T) {
 	techCookie := issueCookieForTest(t, srv, "tech1", RoleTechnician)
 
 	remoteDir := t.TempDir()
+	const remoteWinDir = `C:\Temp\tier2-ft-e2e`
+	// Seed an active viewer-connected support session owned by tech1 (required for non-admin file transfer).
+	ftSessID := protocol.NewUUID()
+	if _, err := store.db.ExecContext(t.Context(), `
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, reason, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'tech1', 'Tech 1', 'oidc', 'INC-900', 'File transfer test', 'attended', 'granted', 'active', 1, 'tok', 'hmac', ?, ?)`,
+		ftSessID, m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+	); err != nil {
+		t.Fatalf("seed tech1 active session: %v", err)
+	}
 	attachMockAgentYamux(t, hub, m.ID, func(stream net.Conn) {
 		defer func() { _ = stream.Close() }()
 		var hdr [4]byte
@@ -412,13 +421,13 @@ func TestFileTransferEndToEndAuditSHA256AndPolicy(t *testing.T) {
 			var out []protocol.FileEntry
 			for _, e := range entries {
 				inf, _ := e.Info()
-				out = append(out, protocol.FileEntry{Name: e.Name(), Path: filepath.Join(remoteDir, e.Name()), IsDir: e.IsDir(), Size: inf.Size()})
+				out = append(out, protocol.FileEntry{Name: e.Name(), Path: remoteWinDir + `\` + e.Name(), IsDir: e.IsDir(), Size: inf.Size()})
 			}
-			sendResp(protocol.FileTransferResponse{OK: true, Path: remoteDir, Entries: out})
+			sendResp(protocol.FileTransferResponse{OK: true, Path: remoteWinDir, Entries: out})
 		case protocol.FileOpMkdir:
-			target := filepath.Join(remoteDir, filepath.Base(req.Path))
+			target := filepath.Join(remoteDir, cleanBaseFilename(req.Path))
 			_ = os.MkdirAll(target, 0o755)
-			sendResp(protocol.FileTransferResponse{OK: true, Path: target})
+			sendResp(protocol.FileTransferResponse{OK: true, Path: req.Path})
 		case protocol.FileOpUpload:
 			dest := filepath.Join(remoteDir, req.Filename)
 			if !req.Overwrite {
@@ -436,9 +445,9 @@ func TestFileTransferEndToEndAuditSHA256AndPolicy(t *testing.T) {
 				return
 			}
 			_ = os.WriteFile(dest, buf.Bytes(), 0o600)
-			sendResp(protocol.FileTransferResponse{OK: true, Path: dest, Size: req.Size, SHA256: actual})
+			sendResp(protocol.FileTransferResponse{OK: true, Path: remoteWinDir + `\` + req.Filename, Size: req.Size, SHA256: actual})
 		case protocol.FileOpDownload:
-			raw, rErr := os.ReadFile(req.Path)
+			raw, rErr := os.ReadFile(filepath.Join(remoteDir, cleanBaseFilename(req.Path)))
 			if rErr != nil {
 				sendResp(protocol.FileTransferResponse{OK: false, Code: "ERR_NOT_FOUND", Error: rErr.Error()})
 				return
@@ -461,7 +470,7 @@ func TestFileTransferEndToEndAuditSHA256AndPolicy(t *testing.T) {
 
 	var mp bytes.Buffer
 	mw := multipart.NewWriter(&mp)
-	_ = mw.WriteField("dest_dir", remoteDir)
+	_ = mw.WriteField("dest_dir", remoteWinDir)
 	_ = mw.WriteField("ticket_ref", "INC-900")
 	_ = mw.WriteField("reason", "deploy hotfix config")
 	fw, _ := mw.CreateFormFile("file", "diag.cfg")
@@ -483,10 +492,9 @@ func TestFileTransferEndToEndAuditSHA256AndPolicy(t *testing.T) {
 	}
 
 	// 1b. Listing files exposes effective policy_mode and max_file_transfer_mb.
-	listReq := httptest.NewRequest(http.MethodGet, "/api/machines/"+m.ID+"/files?path="+remoteDir, nil)
-	listReq.AddCookie(techCookie)
-	listRec := httptest.NewRecorder()
-	handler.ServeHTTP(listRec, listReq)
+	listRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/list", techCookie, map[string]string{
+		"path": remoteWinDir,
+	})
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("list files expected 200 OK, got %d: %s", listRec.Code, listRec.Body.String())
 	}
@@ -505,7 +513,7 @@ func TestFileTransferEndToEndAuditSHA256AndPolicy(t *testing.T) {
 	// 1c. Large duplicate upload (> 256 KiB yamux window) surfaces agent's early ERR_ALREADY_EXISTS (409) instead of 502.
 	var dupMP bytes.Buffer
 	dupMW := multipart.NewWriter(&dupMP)
-	_ = dupMW.WriteField("dest_dir", remoteDir)
+	_ = dupMW.WriteField("dest_dir", remoteWinDir)
 	_ = dupMW.WriteField("ticket_ref", "INC-900")
 	_ = dupMW.WriteField("overwrite", "false")
 	dupFW, _ := dupMW.CreateFormFile("file", "diag.cfg")
@@ -521,11 +529,11 @@ func TestFileTransferEndToEndAuditSHA256AndPolicy(t *testing.T) {
 		t.Fatalf("expected 409 ERR_ALREADY_EXISTS on early agent rejection, got %d: %s", dupRec.Code, dupRec.Body.String())
 	}
 
-	// 2. Download the same file and verify SHA-256 header + bytes.
-	dnReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/machines/%s/files/download?path=%s&ticket_ref=INC-900", m.ID, filepath.Join(remoteDir, "diag.cfg")), nil)
-	dnReq.AddCookie(techCookie)
-	dnRec := httptest.NewRecorder()
-	handler.ServeHTTP(dnRec, dnReq)
+	// 2. Download the same file via POST JSON and verify SHA-256 header + bytes.
+	dnRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/download", techCookie, map[string]string{
+		"path":       remoteWinDir + `\diag.cfg`,
+		"ticket_ref": "INC-900",
+	})
 	if dnRec.Code != http.StatusOK {
 		t.Fatalf("download expected 200 OK, got %d: %s", dnRec.Code, dnRec.Body.String())
 	}
@@ -557,7 +565,7 @@ func TestFileTransferEndToEndAuditSHA256AndPolicy(t *testing.T) {
 
 	var mp2 bytes.Buffer
 	mw2 := multipart.NewWriter(&mp2)
-	_ = mw2.WriteField("dest_dir", remoteDir)
+	_ = mw2.WriteField("dest_dir", remoteWinDir)
 	_ = mw2.WriteField("ticket_ref", "INC-901")
 	fw2, _ := mw2.CreateFormFile("file", "blocked.cfg")
 	_, _ = fw2.Write([]byte("blocked"))
@@ -586,6 +594,7 @@ func TestUploadProgressEventsAndActiveSessionJustificationInheritance(t *testing
 	techCookie := issueCookieForTest(t, srv, "tech1", RoleTechnician)
 
 	remoteDir := t.TempDir()
+	const remoteWinDir = `C:\Temp\tier2-ft-prog`
 	attachMockAgentYamux(t, hub, m.ID, func(stream net.Conn) {
 		defer func() { _ = stream.Close() }()
 		var hdr [4]byte
@@ -608,9 +617,9 @@ func TestUploadProgressEventsAndActiveSessionJustificationInheritance(t *testing
 			}
 			switch req.Op {
 			case protocol.FileOpMkdir:
-				target := filepath.Join(remoteDir, filepath.Base(req.Path))
+				target := filepath.Join(remoteDir, cleanBaseFilename(req.Path))
 				_ = os.MkdirAll(target, 0o755)
-				sendResp(protocol.FileTransferResponse{OK: true, Path: target})
+				sendResp(protocol.FileTransferResponse{OK: true, Path: req.Path})
 			case protocol.FileOpUpload:
 				dest := filepath.Join(remoteDir, req.Filename)
 				var buf bytes.Buffer
@@ -618,9 +627,9 @@ func TestUploadProgressEventsAndActiveSessionJustificationInheritance(t *testing
 				sum := sha256.Sum256(buf.Bytes())
 				actual := hex.EncodeToString(sum[:])
 				_ = os.WriteFile(dest, buf.Bytes(), 0o600)
-				sendResp(protocol.FileTransferResponse{OK: true, Path: dest, Size: req.Size, SHA256: actual})
+				sendResp(protocol.FileTransferResponse{OK: true, Path: remoteWinDir + `\` + req.Filename, Size: req.Size, SHA256: actual})
 			case protocol.FileOpDownload:
-				raw, rErr := os.ReadFile(req.Path)
+				raw, rErr := os.ReadFile(filepath.Join(remoteDir, cleanBaseFilename(req.Path)))
 				if rErr != nil {
 					sendResp(protocol.FileTransferResponse{OK: false, Code: "ERR_NOT_FOUND", Error: rErr.Error()})
 					return
@@ -661,17 +670,17 @@ func TestUploadProgressEventsAndActiveSessionJustificationInheritance(t *testing
 	}
 
 	noJustMkdir := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/mkdir", techCookie, map[string]any{
-		"path": filepath.Join(remoteDir, "sub0"),
+		"path": remoteWinDir + `\sub0`,
 	})
 	if noJustMkdir.Code != http.StatusBadRequest || !strings.Contains(noJustMkdir.Body.String(), "ERR_MISSING_TICKET_OR_REASON") {
 		t.Fatalf("expected 400 ERR_MISSING_TICKET_OR_REASON for mkdir without session, got %d: %s", noJustMkdir.Code, noJustMkdir.Body.String())
 	}
 
-	// 2. Seed an approved and viewer-connected session on this device.
+	// 2. Seed an approved and viewer-connected session owned by tech1 on this device.
 	sessID := protocol.NewUUID()
 	if _, err := store.db.ExecContext(t.Context(), `
 		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, reason, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
-		VALUES (?, ?, 'adm1', 'Admin', 'oidc', 'INC-ACTIVE-77', 'Approved live support session', 'attended', 'granted', 'active', 1, 'tok', 'hmac', ?, ?)`,
+		VALUES (?, ?, 'tech1', 'Tech 1', 'oidc', 'INC-ACTIVE-77', 'Approved live support session', 'attended', 'granted', 'active', 1, 'tok', 'hmac', ?, ?)`,
 		sessID, m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
 	); err != nil {
 		t.Fatalf("seed active session: %v", err)
@@ -693,7 +702,7 @@ func TestUploadProgressEventsAndActiveSessionJustificationInheritance(t *testing
 	payload := bytes.Repeat([]byte("Z"), 64*1024)
 	var mp bytes.Buffer
 	mw := multipart.NewWriter(&mp)
-	_ = mw.WriteField("dest_dir", remoteDir)
+	_ = mw.WriteField("dest_dir", remoteWinDir)
 	_ = mw.WriteField("transfer_id", customTransferID)
 	fw, _ := mw.CreateFormFile("file", "bundle.zip")
 	_, _ = fw.Write(payload)
@@ -736,16 +745,15 @@ func TestUploadProgressEventsAndActiveSessionJustificationInheritance(t *testing
 
 	// 4. Mkdir and Download with empty ticket_ref/reason succeed under active session.
 	mkRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/mkdir", techCookie, map[string]any{
-		"path": filepath.Join(remoteDir, "sub-active"),
+		"path": remoteWinDir + `\sub-active`,
 	})
 	if mkRec.Code != http.StatusCreated {
 		t.Fatalf("mkdir with active session expected 201, got %d: %s", mkRec.Code, mkRec.Body.String())
 	}
 
-	dnReq := httptest.NewRequest(http.MethodGet, "/api/machines/"+m.ID+"/files/download?path="+filepath.Join(remoteDir, "bundle.zip"), nil)
-	dnReq.AddCookie(techCookie)
-	dnRec := httptest.NewRecorder()
-	handler.ServeHTTP(dnRec, dnReq)
+	dnRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/download", techCookie, map[string]string{
+		"path": remoteWinDir + `\bundle.zip`,
+	})
 	if dnRec.Code != http.StatusOK || dnRec.Body.Len() != len(payload) {
 		t.Fatalf("download with active session expected 200 and full payload, got %d len=%d: %s", dnRec.Code, dnRec.Body.Len(), dnRec.Body.String())
 	}
@@ -759,7 +767,15 @@ func TestUploadProgressEventsAndActiveSessionJustificationInheritance(t *testing
 		t.Fatalf("terminal start with active session expected 201, got %d: %s", termRec.Code, termRec.Body.String())
 	}
 
-	// 6. Elevated App launch with empty ticket_ref/reason succeeds under active session.
+	// 6. Elevated App launch with empty ticket_ref/reason succeeds under admin's active session.
+	admSessID := protocol.NewUUID()
+	if _, err := store.db.ExecContext(t.Context(), `
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, reason, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'adm1', 'Admin', 'oidc', 'INC-ACTIVE-78', 'Approved admin session', 'attended', 'granted', 'active', 1, 'tok2', 'hmac2', ?, ?)`,
+		admSessID, m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+	); err != nil {
+		t.Fatalf("seed admin active session: %v", err)
+	}
 	_ = doJSONReq(t, handler, http.MethodPut, "/api/policies", adminCookie, Policy{
 		ID:                    "global",
 		ConsentTimeoutSeconds: 45,

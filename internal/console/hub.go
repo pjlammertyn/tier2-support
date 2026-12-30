@@ -30,10 +30,12 @@ type agentConn struct {
 }
 
 type uiClient struct {
-	id   string
-	role string
-	conn *websocket.Conn
-	send chan []byte
+	id            string
+	userSessionID string
+	role          string
+	expiresAt     time.Time
+	conn          *websocket.Conn
+	send          chan []byte
 }
 
 // UIEvent is streamed over /ws/ui to authenticated Console browsers.
@@ -369,15 +371,21 @@ func (h *Hub) dispatchAgentEvent(ctx context.Context, machineID string, env prot
 			return
 		}
 		if ev.Granted {
-			_, _ = h.store.db.ExecContext(ctx, "UPDATE sessions SET consent_status = 'granted' WHERE id = ? AND machine_id = ?", ev.SessionID, machineID)
+			_, _ = h.store.db.ExecContext(ctx, "UPDATE sessions SET consent_status = 'granted' WHERE id = ? AND machine_id = ? AND status = 'awaiting_consent'", ev.SessionID, machineID)
 		} else {
 			now := time.Now().UTC()
-			_, _ = h.store.db.ExecContext(ctx, `
+			res, err := h.store.db.ExecContext(ctx, `
 				UPDATE sessions
 				SET consent_status = 'denied', status = 'ended', ended_at = ?, end_reason = ?, ephemeral_token = NULL, relay_hmac_key = NULL
-				WHERE id = ? AND machine_id = ?`,
+				WHERE id = ? AND machine_id = ? AND status = 'awaiting_consent'`,
 				now, defaultString(ev.Reason, "user_denied"), ev.SessionID, machineID,
 			)
+			if err != nil {
+				return
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return
+			}
 			h.relay.RemoveSession(ev.SessionID)
 			_, _ = h.store.AppendAudit(ctx, "endpoint-user", "endpoint", "SESSION_CONSENT_DENIED", machineID, "", map[string]string{
 				"session_id": ev.SessionID,
@@ -391,13 +399,20 @@ func (h *Hub) dispatchAgentEvent(ctx context.Context, machineID string, env prot
 		if err := env.DecodePayload(&ev); err != nil {
 			return
 		}
-		_, _ = h.store.db.ExecContext(ctx, `
+		now := time.Now().UTC()
+		res, err := h.store.db.ExecContext(ctx, `
 			UPDATE sessions
 			SET status = 'active', consent_status = COALESCE(NULLIF(consent_status, 'pending'), 'granted'),
 				ephemeral_token = ?, ice_ufrag = COALESCE(NULLIF(?, ''), ice_ufrag), viewer_connected = 0
-			WHERE id = ? AND machine_id = ?`,
-			ev.EphemeralToken, ev.ICEUfrag, ev.SessionID, machineID,
+			WHERE id = ? AND machine_id = ? AND status IN ('requested', 'awaiting_consent') AND expires_at > ?`,
+			ev.EphemeralToken, ev.ICEUfrag, ev.SessionID, machineID, now,
 		)
+		if err != nil {
+			return
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return
+		}
 		if sess, err := h.getSession(ctx, ev.SessionID); err == nil {
 			_ = h.relay.RegisterSession(sess)
 			h.BroadcastUI("SESSION_UPDATED", sess)
@@ -415,7 +430,7 @@ func (h *Hub) dispatchAgentEvent(ctx context.Context, machineID string, env prot
 		if err := env.DecodePayload(&ev); err != nil {
 			return
 		}
-		h.finalizeSession(ctx, ev.SessionID, defaultString(ev.Reason, "agent_stopped"))
+		h.finalizeSessionForMachine(ctx, ev.SessionID, machineID, defaultString(ev.Reason, "agent_stopped"))
 
 	case protocol.MsgUnattendedApprovalResult:
 		var ev protocol.UnattendedApprovalResultEvent
@@ -434,7 +449,12 @@ func (h *Hub) dispatchAgentEvent(ctx context.Context, machineID string, env prot
 		if err := env.DecodePayload(&ev); err != nil {
 			return
 		}
-		_, _ = h.store.AppendAudit(ctx, machineID, "agent", "UPDATE_"+stringsToUpper(ev.Status), machineID, "", ev)
+		safeStatus := "unknown"
+		switch strings.ToLower(strings.TrimSpace(ev.Status)) {
+		case "succeeded", "failed", "rolled_back":
+			safeStatus = strings.ToLower(strings.TrimSpace(ev.Status))
+		}
+		_, _ = h.store.AppendAudit(ctx, machineID, "agent", "UPDATE_"+stringsToUpper(safeStatus), machineID, "", ev)
 		h.BroadcastUI("UPDATE_RESULT", ev)
 
 	case protocol.MsgIntegrityViolation:
@@ -484,16 +504,27 @@ func (h *Hub) dispatchAgentEvent(ctx context.Context, machineID string, env prot
 }
 
 func (h *Hub) finalizeSession(ctx context.Context, sessionID, reason string) {
+	h.finalizeSessionForMachine(ctx, sessionID, "", reason)
+}
+
+func (h *Hub) finalizeSessionForMachine(ctx context.Context, sessionID, expectedMachineID, reason string) {
 	revokeActorID, revokeActorRole := "", ""
 	if reason == "user_disconnected" {
 		revokeActorID, revokeActorRole = "endpoint-user", "endpoint"
 	}
-	h.finalizeSessionWithGrantRevoke(ctx, sessionID, reason, revokeActorID, revokeActorRole)
+	h.finalizeSessionWithGrantRevokeForMachine(ctx, sessionID, expectedMachineID, reason, revokeActorID, revokeActorRole)
 }
 
 func (h *Hub) finalizeSessionWithGrantRevoke(ctx context.Context, sessionID, reason, revokeActorID, revokeActorRole string) {
+	h.finalizeSessionWithGrantRevokeForMachine(ctx, sessionID, "", reason, revokeActorID, revokeActorRole)
+}
+
+func (h *Hub) finalizeSessionWithGrantRevokeForMachine(ctx context.Context, sessionID, expectedMachineID, reason, revokeActorID, revokeActorRole string) {
 	sess, err := h.getSession(ctx, sessionID)
 	if err != nil {
+		return
+	}
+	if expectedMachineID != "" && sess.MachineID != expectedMachineID {
 		return
 	}
 	if sess.Status == "ended" || sess.Status == "killed" {
@@ -605,11 +636,40 @@ func (h *Hub) ListActiveSessions(ctx context.Context) ([]Session, error) {
 	return out, rows.Err()
 }
 
+// DisconnectUISession closes any live /ws/ui connections bound to operator session sessID.
+func (h *Hub) DisconnectUISession(sessID string) {
+	if h == nil || strings.TrimSpace(sessID) == "" {
+		return
+	}
+	h.mu.Lock()
+	var targets []*uiClient
+	for id, c := range h.uiClients {
+		if c.userSessionID == sessID {
+			targets = append(targets, c)
+			delete(h.uiClients, id)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range targets {
+		_ = c.conn.Close(websocket.StatusPolicyViolation, "session revoked")
+	}
+}
+
 // HandleUIWS upgrades authenticated Console browsers to receive role-appropriate snapshots and delta events.
 func (h *Hub) HandleUIWS(w http.ResponseWriter, r *http.Request) {
 	id, ok := IdentityFromContext(r.Context())
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
+		return
+	}
+	var expiresAt time.Time
+	if strings.TrimSpace(id.ExpiresAt) != "" {
+		if parsed, parseErr := time.Parse(time.RFC3339, id.ExpiresAt); parseErr == nil {
+			expiresAt = parsed.UTC()
+		}
+	}
+	if !expiresAt.IsZero() && !time.Now().UTC().Before(expiresAt) {
+		writeJSONError(w, http.StatusUnauthorized, "ERR_SESSION_EXPIRED", "session expired")
 		return
 	}
 	var acceptOpts *websocket.AcceptOptions
@@ -627,10 +687,12 @@ func (h *Hub) HandleUIWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &uiClient{
-		id:   protocol.NewUUID(),
-		role: id.Role,
-		conn: wsConn,
-		send: make(chan []byte, 256),
+		id:            protocol.NewUUID(),
+		userSessionID: id.SessionID,
+		role:          id.Role,
+		expiresAt:     expiresAt,
+		conn:          wsConn,
+		send:          make(chan []byte, 256),
 	}
 
 	h.mu.Lock()
@@ -650,7 +712,13 @@ func (h *Hub) HandleUIWS(w http.ResponseWriter, r *http.Request) {
 		_ = wsConn.Write(r.Context(), websocket.MessageText, raw)
 	}
 
-	ctx, cancel := context.WithCancel(r.Context())
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if !expiresAt.IsZero() {
+		ctx, cancel = context.WithDeadline(r.Context(), expiresAt)
+	} else {
+		ctx, cancel = context.WithCancel(r.Context())
+	}
 	defer cancel()
 
 	go func() {

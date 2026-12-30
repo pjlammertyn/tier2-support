@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,9 +31,15 @@ func TestRBACResolverPrecedence(t *testing.T) {
 		AdminClaims:      []string{"role=tier2_admin"},
 	})
 
+	// Bare CN must not satisfy a full-DN target (prevents cross-OU spoofing).
 	role, err := r.Resolve([]string{"Tier2Support-Techs", "GG-Tier2Support-Admins"}, nil)
+	if err != nil || role != RoleTechnician {
+		t.Fatalf("expected bare CN not to match DN admin target (technician), got role=%q err=%v", role, err)
+	}
+
+	role, err = r.Resolve([]string{"Tier2Support-Techs", "CN=GG-Tier2Support-Admins,OU=SecurityGroups,DC=corp,DC=lan"}, nil)
 	if err != nil || role != RoleAdmin {
-		t.Fatalf("expected admin precedence, got role=%q err=%v", role, err)
+		t.Fatalf("expected admin precedence with full DN, got role=%q err=%v", role, err)
 	}
 
 	role, err = r.Resolve([]string{"CN=Tier2Support-Techs,OU=Groups,DC=corp,DC=lan"}, nil)
@@ -121,9 +128,16 @@ func TestADLoginWithTOTPStepUp(t *testing.T) {
 		t.Fatalf("expected 401 enrollment challenge, got %d: %s", rec1.Code, rec1.Body.String())
 	}
 
-	var secret string
-	if err := store.db.QueryRow("SELECT secret_b32 FROM user_totp WHERE username = 'bob'").Scan(&secret); err != nil {
+	var storedSecret string
+	if err := store.db.QueryRow("SELECT secret_b32 FROM user_totp WHERE username = 'bob'").Scan(&storedSecret); err != nil {
 		t.Fatalf("loading generated TOTP secret: %v", err)
+	}
+	if !strings.HasPrefix(storedSecret, "enc:v1:") {
+		t.Fatalf("expected TOTP secret encrypted at rest with enc:v1:, got %q", storedSecret)
+	}
+	secret, err := ad.decryptTOTPSecret("bob", storedSecret)
+	if err != nil {
+		t.Fatalf("decryptTOTPSecret: %v", err)
 	}
 	code, err := ComputeTOTPCode(secret, time.Now().UTC())
 	if err != nil {
@@ -140,6 +154,14 @@ func TestADLoginWithTOTPStepUp(t *testing.T) {
 	}
 	if len(rec2.Result().Cookies()) == 0 {
 		t.Fatal("expected tier2_session cookie to be set")
+	}
+
+	// Step 3: replaying the same TOTP code must be rejected.
+	req3 := httptest.NewRequest(http.MethodPost, "/auth/ad/login", bytes.NewReader(body2))
+	rec3 := httptest.NewRecorder()
+	ad.HandleLogin(rec3, req3)
+	if rec3.Code != http.StatusUnauthorized {
+		t.Fatalf("expected replayed TOTP code rejected with 401, got %d: %s", rec3.Code, rec3.Body.String())
 	}
 }
 
@@ -220,5 +242,56 @@ func TestSessionManagerDevAuthBypass(t *testing.T) {
 	adminOnly.ServeHTTP(rec4, httptest.NewRequest(http.MethodGet, "/auth/me", nil))
 	if rec4.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after disabling dev auth, got %d", rec4.Code)
+	}
+}
+
+func TestCSRFAndSecurityHeadersMiddleware(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	wrapped := SecurityHeaders(CSRFProtection(false)(okHandler))
+
+	// Cross-site Sec-Fetch-Site must be blocked on mutating API requests.
+	reqCross := httptest.NewRequest(http.MethodPost, "/api/policies", bytes.NewReader([]byte(`{}`)))
+	reqCross.Host = "console.example.com"
+	reqCross.Header.Set("Content-Type", "application/json")
+	reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCross := httptest.NewRecorder()
+	wrapped.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site Sec-Fetch-Site, got %d", recCross.Code)
+	}
+
+	// Mismatched Origin must be blocked.
+	reqOrig := httptest.NewRequest(http.MethodPost, "/api/policies", bytes.NewReader([]byte(`{}`)))
+	reqOrig.Host = "console.example.com"
+	reqOrig.Header.Set("Content-Type", "application/json")
+	reqOrig.Header.Set("Origin", "https://evil.example.net")
+	recOrig := httptest.NewRecorder()
+	wrapped.ServeHTTP(recOrig, reqOrig)
+	if recOrig.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched Origin, got %d", recOrig.Code)
+	}
+
+	// Same-origin JSON POST passes and gets console CSP header.
+	reqSame := httptest.NewRequest(http.MethodPost, "/api/policies", bytes.NewReader([]byte(`{}`)))
+	reqSame.Host = "console.example.com"
+	reqSame.Header.Set("Content-Type", "application/json")
+	reqSame.Header.Set("Origin", "https://console.example.com")
+	recSame := httptest.NewRecorder()
+	wrapped.ServeHTTP(recSame, reqSame)
+	if recSame.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin JSON POST, got %d", recSame.Code)
+	}
+	if recSame.Header().Get("Content-Security-Policy") == "" {
+		t.Fatal("expected CSP header on console route")
+	}
+
+	// /viewer/ omits default CSP so ServeViewer sets its path-scoped CSP.
+	reqViewer := httptest.NewRequest(http.MethodGet, "/viewer/sess-1/", nil)
+	recViewer := httptest.NewRecorder()
+	wrapped.ServeHTTP(recViewer, reqViewer)
+	if recViewer.Header().Get("Content-Security-Policy") != "" {
+		t.Fatalf("expected SecurityHeaders to skip CSP on /viewer/, got %q", recViewer.Header().Get("Content-Security-Policy"))
 	}
 }

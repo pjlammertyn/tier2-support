@@ -59,6 +59,23 @@ func execFileTransferWithPAM(stream net.Conn, req protocol.FileTransferRequest) 
 		return
 	}
 	defer func() { _ = primaryToken.Close() }()
+	execFileTransferWithToken(stream, req, primaryToken, displayUser)
+}
+
+// execFileTransferAsConsoleUser delegates user-context file operations to `--file-worker` running
+// strictly under the active interactive console user's primary token (never LocalSystem).
+func execFileTransferAsConsoleUser(stream net.Conn, req protocol.FileTransferRequest) {
+	req.Credentials = nil
+	primaryToken, _, displayUser, err := openActiveUserPrimaryToken()
+	if err != nil {
+		writeFileErr(stream, protocol.ErrCodeNoActiveSession, fmt.Sprintf("interactive console user unavailable: %v", err))
+		return
+	}
+	defer func() { _ = primaryToken.Close() }()
+	execFileTransferWithToken(stream, req, primaryToken, displayUser)
+}
+
+func execFileTransferWithToken(stream net.Conn, req protocol.FileTransferRequest, primaryToken windows.Token, displayUser string) {
 
 	exePath, err := os.Executable()
 	if err != nil {

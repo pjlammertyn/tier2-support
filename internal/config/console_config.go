@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -316,9 +317,21 @@ func (c *ConsoleConfig) Validate() error {
 			return fmt.Errorf("auth.ad.url must use ldaps:// scheme, got %q", c.Auth.AD.URL)
 		}
 	}
+	if c.Auth.OIDC.Enabled {
+		if strings.TrimSpace(c.Auth.OIDC.IssuerURL) != "" && !isAllowedHTTPSURL(c.Auth.OIDC.IssuerURL, c.Auth.DevBypass.Enabled) {
+			return fmt.Errorf("auth.oidc.issuer_url must use https:// scheme, got %q", c.Auth.OIDC.IssuerURL)
+		}
+		if strings.TrimSpace(c.Auth.OIDC.RedirectURL) != "" && !isAllowedHTTPSURL(c.Auth.OIDC.RedirectURL, c.Auth.DevBypass.Enabled) {
+			return fmt.Errorf("auth.oidc.redirect_url must use https:// scheme, got %q", c.Auth.OIDC.RedirectURL)
+		}
+	}
 	if c.SIEM.Enabled {
 		switch c.SIEM.Protocol {
-		case "syslog-tls", "webhook-json":
+		case "syslog-tls":
+		case "webhook-json":
+			if strings.TrimSpace(c.SIEM.Endpoint) != "" && !isAllowedHTTPSURL(c.SIEM.Endpoint, c.Auth.DevBypass.Enabled) {
+				return fmt.Errorf("siem.endpoint must use https:// scheme for webhook-json, got %q", c.SIEM.Endpoint)
+			}
 		default:
 			return fmt.Errorf("unsupported siem.protocol %q", c.SIEM.Protocol)
 		}
@@ -393,6 +406,12 @@ func (c *ConsoleConfig) Validate() error {
 		}
 		if c.PAM.OpenBao.TimeoutSeconds < 0 {
 			return fmt.Errorf("pam.openbao.timeout_seconds must be non-negative")
+		}
+		if err := validateVaultMountPath(c.PAM.OpenBao.MountPath, "pam.openbao.mount_path"); err != nil {
+			return err
+		}
+		if err := validateVaultMountPath(c.PAM.OpenBao.AppRoleMount, "pam.openbao.approle_mount"); err != nil {
+			return err
 		}
 	case PAMProviderManual:
 		if c.PAM.Manual.CacheTTLMinutes < 0 || c.PAM.Manual.CacheTTLMinutes > 60 {
@@ -555,6 +574,41 @@ func overrideStringMap(envKey string, dst *map[string]string) {
 		}
 		*dst = out
 	}
+}
+
+func isAllowedHTTPSURL(raw string, allowLocalHTTP bool) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return true
+	case "http":
+		if !allowLocalHTTP {
+			return false
+		}
+		h := strings.ToLower(u.Hostname())
+		return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	default:
+		return false
+	}
+}
+
+func validateVaultMountPath(mount, field string) error {
+	m := strings.Trim(strings.TrimSpace(mount), "/")
+	if m == "" {
+		return nil
+	}
+	if strings.Contains(m, "..") || strings.ContainsAny(m, "?#\\") {
+		return fmt.Errorf("%s contains unsafe path characters: %q", field, mount)
+	}
+	for _, r := range m {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' || r == '/') {
+			return fmt.Errorf("%s contains invalid character %q", field, r)
+		}
+	}
+	return nil
 }
 
 func validatePAMIdentifier(val string, allowDomainPrefix bool) error {

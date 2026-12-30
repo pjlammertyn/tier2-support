@@ -58,6 +58,30 @@ func TestAuditHashChainAndTamperDetection(t *testing.T) {
 	}
 }
 
+func TestAuditV2CoversRoleAndTicketAndDuplicateHardwareUUID(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	if _, err := store.AppendAudit(ctx, "tech1", RoleTechnician, "SESSION_STARTED", "m-1", "INC-42", map[string]string{"ok": "1"}); err != nil {
+		t.Fatalf("AppendAudit: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, "UPDATE audit_logs SET ticket_ref = 'INC-999' WHERE id = 1"); err != nil {
+		t.Fatalf("tampering ticket_ref: %v", err)
+	}
+	if res, err := store.VerifyAuditChain(ctx); err != nil || res.Valid || res.FirstBrokenID != 1 {
+		t.Fatalf("expected ticket_ref tamper detection, got res=%+v err=%v", res, err)
+	}
+
+	m1 := Machine{ID: "m-1", HardwareUUID: "hw-uuid-dup", Hostname: "PC-1", ApprovalStatus: "approved"}
+	if _, err := store.UpsertEnrolledMachine(ctx, m1); err != nil {
+		t.Fatalf("UpsertEnrolledMachine 1: %v", err)
+	}
+	m2 := Machine{ID: "m-2", HardwareUUID: "hw-uuid-dup", Hostname: "PC-2", ApprovalStatus: "pending"}
+	if _, err := store.UpsertEnrolledMachine(ctx, m2); err != ErrMachineAlreadyEnrolled {
+		t.Fatalf("expected ErrMachineAlreadyEnrolled, got %v", err)
+	}
+}
+
 func TestEncryptedOnlineBackup(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()

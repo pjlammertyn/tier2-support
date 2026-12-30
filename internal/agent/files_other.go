@@ -28,3 +28,10 @@ func execFileTransferWithPAM(stream net.Conn, req protocol.FileTransferRequest) 
 	}
 	writeFileErr(stream, "ERR_UNSUPPORTED_OS", "Windows PAM elevation for file transfer is only supported on Windows endpoints")
 }
+
+func execFileTransferAsConsoleUser(stream net.Conn, req protocol.FileTransferRequest) {
+	if req.Credentials != nil {
+		req.Credentials.Password = ""
+	}
+	writeFileErr(stream, "ERR_UNSUPPORTED_OS", "Windows interactive user file worker is only supported on Windows endpoints")
+}

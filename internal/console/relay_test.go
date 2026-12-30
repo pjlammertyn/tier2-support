@@ -138,13 +138,17 @@ func TestSinglePortUDP3478Demux(t *testing.T) {
 	if err := frame.VerifyHMAC([]byte(hmacKey)); err != nil {
 		t.Fatalf("VerifyHMAC: %v", err)
 	}
-	if string(frame.Payload) != string(stunPkt) {
-		t.Fatal("relayed browser STUN payload mismatch")
+	seq, gotSTUN, err := protocol.DecodeMediaPayload(frame.Payload)
+	if err != nil {
+		t.Fatalf("DecodeMediaPayload: %v", err)
+	}
+	if seq != 1 || string(gotSTUN) != string(stunPkt) {
+		t.Fatalf("relayed browser STUN payload mismatch: seq=%d len=%d", seq, len(gotSTUN))
 	}
 
 	// 4. Agent FrameTypeMedia unwraps and forwards raw DTLS-SRTP payload to BrowserAddr.
 	dtlsPayload := []byte("dtls-srtp-packet")
-	mediaFrame := protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, []byte(hmacKey), dtlsPayload)
+	mediaFrame := protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, []byte(hmacKey), protocol.EncodeMediaPayload(1, dtlsPayload))
 	relay.HandleUDPPacket(writer, agentSrc, mediaFrame)
 	if len(writer.packets) != 2 {
 		t.Fatalf("expected 2nd relayed packet to browser, got %d", len(writer.packets))
@@ -171,6 +175,10 @@ func (p pipeOpener) OpenHTTPStream(_ string) (net.Conn, error) {
 		}
 		rec := httptest.NewRecorder()
 		p.handler.ServeHTTP(rec, req)
+		if req.Body != nil {
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+		}
 		resp := rec.Result()
 		_ = resp.Write(c2)
 	}()

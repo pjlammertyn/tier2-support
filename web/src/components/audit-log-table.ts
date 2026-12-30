@@ -72,7 +72,10 @@ function prettyJSON(raw: string): string {
 }
 
 function csvEscape(v: string): string {
-  const s = v ?? '';
+  let s = v ?? '';
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\n\r]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }

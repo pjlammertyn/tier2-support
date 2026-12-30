@@ -236,16 +236,47 @@ func (tm *TerminalManager) remove(id string) {
 	}
 }
 
-// CloseForMachine terminates all active terminal sessions targeting machineID.
-func (tm *TerminalManager) CloseForMachine(machineID, reason string) int {
-	tm.mu.RLock()
+// CloseForSession terminates all active or unattached terminal sessions belonging to operator session sessID.
+func (tm *TerminalManager) CloseForSession(sessID, reason string) int {
+	if tm == nil || strings.TrimSpace(sessID) == "" {
+		return 0
+	}
+	tm.mu.Lock()
 	var victims []*terminalSession
-	for _, ts := range tm.sessions {
-		if ts.MachineID == machineID {
+	for id, ts := range tm.sessions {
+		if ts.SessionID == sessID {
 			victims = append(victims, ts)
+			ts.mu.Lock()
+			attached := ts.attached
+			ts.mu.Unlock()
+			if !attached {
+				delete(tm.sessions, id)
+			}
 		}
 	}
-	tm.mu.RUnlock()
+	tm.mu.Unlock()
+	for _, ts := range victims {
+		ts.stop(reason)
+	}
+	return len(victims)
+}
+
+// CloseForMachine terminates all active terminal sessions targeting machineID.
+func (tm *TerminalManager) CloseForMachine(machineID, reason string) int {
+	tm.mu.Lock()
+	var victims []*terminalSession
+	for id, ts := range tm.sessions {
+		if ts.MachineID == machineID {
+			victims = append(victims, ts)
+			ts.mu.Lock()
+			attached := ts.attached
+			ts.mu.Unlock()
+			if !attached {
+				delete(tm.sessions, id)
+			}
+		}
+	}
+	tm.mu.Unlock()
 	for _, ts := range victims {
 		ts.stop(reason)
 	}
@@ -254,12 +285,18 @@ func (tm *TerminalManager) CloseForMachine(machineID, reason string) int {
 
 // CloseAll terminates every active terminal session console-wide (used by Emergency Kill-Switch).
 func (tm *TerminalManager) CloseAll(reason string) int {
-	tm.mu.RLock()
+	tm.mu.Lock()
 	victims := make([]*terminalSession, 0, len(tm.sessions))
-	for _, ts := range tm.sessions {
+	for id, ts := range tm.sessions {
 		victims = append(victims, ts)
+		ts.mu.Lock()
+		attached := ts.attached
+		ts.mu.Unlock()
+		if !attached {
+			delete(tm.sessions, id)
+		}
 	}
-	tm.mu.RUnlock()
+	tm.mu.Unlock()
 	for _, ts := range victims {
 		ts.stop(reason)
 	}
@@ -330,7 +367,11 @@ func (s *Server) handleStartTerminal(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "ERR_DEVICE_NOT_APPROVED", "device is not approved for terminal access")
 		return
 	}
-	pol := s.store.GetEffectivePolicy(r.Context(), m.GroupName)
+	pol, err := s.store.GetEffectivePolicy(r.Context(), m.GroupName)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed loading effective policy")
+		return
+	}
 	if !pol.AllowTerminal {
 		writeJSONError(w, http.StatusForbidden, "ERR_TERMINAL_DISABLED", "managed terminal access is disabled by policy")
 		return
@@ -350,24 +391,15 @@ func (s *Server) handleStartTerminal(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "ERR_ELEVATED_TERMINAL_DISABLED", "elevated terminal access is disabled by policy")
 			return
 		}
-		// Enforce step-up TOTP verification if the operator has a confirmed TOTP enrollment.
-		var secret string
-		var confirmed int
-		totpErr := s.store.db.QueryRowContext(r.Context(), "SELECT secret_b32, confirmed FROM user_totp WHERE username = ?", id.Subject).Scan(&secret, &confirmed)
-		if totpErr == nil && confirmed != 0 {
-			code := strings.TrimSpace(req.TOTPCode)
-			if code == "" {
-				writeJSONError(w, http.StatusForbidden, "ERR_STEPUP_TOTP_REQUIRED", "step-up TOTP verification code is required for elevated shell access")
-				return
-			}
-			if !VerifyTOTPCode(secret, code, time.Now().UTC()) {
+		if status, code, msg, ok := s.verifyStepUpTOTP(r.Context(), id, req.TOTPCode); !ok {
+			if code == "ERR_INVALID_TOTP" {
 				_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "TERMINAL_STEPUP_FAILED", m.ID, req.TicketRef, map[string]string{
 					"hostname":  m.Hostname,
 					"privilege": priv,
 				})
-				writeJSONError(w, http.StatusForbidden, "ERR_INVALID_TOTP", "invalid TOTP step-up verification code")
-				return
 			}
+			writeJSONError(w, status, code, msg)
+			return
 		}
 	}
 
@@ -482,8 +514,8 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "ERR_NOT_FOUND", "terminal session not found")
 		return
 	}
-	if id.Role != RoleAdmin && ts.ActorID != id.Subject {
-		writeJSONError(w, http.StatusForbidden, "ERR_FORBIDDEN", "terminal session belongs to another operator")
+	if ts.ActorID != id.Subject || ts.SessionID != id.SessionID {
+		writeJSONError(w, http.StatusForbidden, "ERR_FORBIDDEN", "terminal WebSocket is bound to its creating operator session")
 		return
 	}
 	if time.Now().UTC().After(ts.ExpiresAt) {
@@ -543,8 +575,18 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	termCtx, cancel := context.WithDeadline(r.Context(), ts.ExpiresAt)
 	defer cancel()
 	ts.mu.Lock()
+	if ts.closed {
+		ts.mu.Unlock()
+		cancel()
+		return
+	}
 	ts.cancelFunc = cancel
 	ts.mu.Unlock()
+
+	go func() {
+		<-termCtx.Done()
+		closeActiveStream()
+	}()
 
 	sendTermOpen := func(dst net.Conn, creds *protocol.PAMCredentials) error {
 		defer func() {

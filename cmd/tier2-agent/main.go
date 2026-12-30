@@ -22,11 +22,13 @@ import (
 var Version = "dev"
 
 func main() {
-	config.LoadDotEnv(".env")
-
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(2)
+	}
+	// Only load a .env file when explicitly passed via TIER2_AGENT_ENV_FILE.
+	if envFile := strings.TrimSpace(os.Getenv("TIER2_AGENT_ENV_FILE")); envFile != "" {
+		config.LoadDotEnv(envFile)
 	}
 
 	switch os.Args[1] {
@@ -51,7 +53,9 @@ func main() {
 	case "enroll":
 		fs := flag.NewFlagSet("enroll", flag.ExitOnError)
 		baseURL := fs.String("base-url", "", "Console base URL (https://...)")
-		token := fs.String("token", "", "Enrollment token")
+		token := fs.String("token", "", "Enrollment token (prefer --token-stdin or TIER2_ENROLLMENT_TOKEN)")
+		tokenStdin := fs.Bool("token-stdin", false, "Read enrollment token from stdin")
+		allowHTTP := fs.Bool("allow-http-dev", false, "Allow loopback http:// Console URL for local development")
 		caCert := fs.String("ca-cert", "", "Path to Root CA certificate PEM")
 		certOut := fs.String("cert-out", `C:\ProgramData\Tier2Support\agent.crt`, "Output path for signed client certificate PEM")
 		keyOut := fs.String("key-out", `C:\ProgramData\Tier2Support\agent.key`, "Output path for private key PEM")
@@ -61,10 +65,22 @@ func main() {
 		lanIP := fs.String("lan-ip", "", "Endpoint LAN IP (optional)")
 		_ = fs.Parse(os.Args[2:])
 
+		tok := strings.TrimSpace(*token)
+		if *tokenStdin {
+			raw, rErr := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+			if rErr != nil {
+				fmt.Fprintf(os.Stderr, "reading token from stdin failed: %v\n", rErr)
+				os.Exit(1)
+			}
+			tok = strings.TrimSpace(string(raw))
+		} else if tok == "" {
+			tok = strings.TrimSpace(os.Getenv("TIER2_ENROLLMENT_TOKEN"))
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		res, err := agent.EnrollEndpoint(ctx, agent.EnrollOptions{
 			BaseURL:      *baseURL,
-			Token:        *token,
+			Token:        tok,
 			CACertPath:   *caCert,
 			CertOutPath:  *certOut,
 			KeyOutPath:   *keyOut,
@@ -72,6 +88,7 @@ func main() {
 			Hostname:     *hostname,
 			OSVersion:    *osVersion,
 			LANIP:        *lanIP,
+			AllowHTTP:    *allowHTTP,
 		})
 		cancel()
 		if err != nil {

@@ -262,15 +262,19 @@ public:
           pollThread_(nullptr),
           stopEvent_(nullptr),
           lastReady_(false) {
+        InitializeCriticalSection(&cs_);
         DllAddRef();
     }
 
     ~Tier2Provider() {
         StopPolling();
+        EnterCriticalSection(&cs_);
         if (events_) {
             events_->Release();
             events_ = nullptr;
         }
+        LeaveCriticalSection(&cs_);
+        DeleteCriticalSection(&cs_);
         DllRelease();
     }
 
@@ -312,14 +316,20 @@ public:
 
     IFACEMETHODIMP Advise(ICredentialProviderEvents* pcpe, UINT_PTR upAdviseContext) override {
         StopPolling();
+        EnterCriticalSection(&cs_);
         if (events_) {
             events_->Release();
             events_ = nullptr;
         }
         events_ = pcpe;
+        bool shouldStart = false;
         if (events_) {
             events_->AddRef();
             adviseCtx_ = upAdviseContext;
+            shouldStart = true;
+        }
+        LeaveCriticalSection(&cs_);
+        if (shouldStart) {
             StartPolling();
         }
         return S_OK;
@@ -327,11 +337,13 @@ public:
 
     IFACEMETHODIMP UnAdvise() override {
         StopPolling();
+        EnterCriticalSection(&cs_);
         if (events_) {
             events_->Release();
             events_ = nullptr;
         }
         adviseCtx_ = 0;
+        LeaveCriticalSection(&cs_);
         return S_OK;
     }
 
@@ -373,18 +385,18 @@ public:
         BrokerStatus st;
         if (QueryBrokerStatus(sessId, st) && st.ready) {
             cachedStatus_ = st;
-            lastReady_ = true;
+            lastReady_.store(true, std::memory_order_release);
             *pdwCount = 1;
             *pdwDefault = 0;
         } else {
             cachedStatus_ = BrokerStatus{};
-            lastReady_ = false;
+            lastReady_.store(false, std::memory_order_release);
         }
         return S_OK;
     }
 
     IFACEMETHODIMP GetCredentialAt(DWORD dwIndex, ICredentialProviderCredential** ppcpc) override {
-        if (!ppcpc || dwIndex != 0 || !lastReady_) {
+        if (!ppcpc || dwIndex != 0 || !lastReady_.load(std::memory_order_acquire)) {
             return E_INVALIDARG;
         }
         *ppcpc = new (std::nothrow) Tier2Credential(
@@ -400,17 +412,34 @@ private:
         while (WaitForSingleObject(self->stopEvent_, 1000) == WAIT_TIMEOUT) {
             BrokerStatus st;
             bool nowReady = QueryBrokerStatus(sessId, st) && st.ready;
-            if (nowReady != self->lastReady_ && self->events_) {
-                self->events_->CredentialsChanged(self->adviseCtx_);
+            if (nowReady != self->lastReady_.load(std::memory_order_acquire)) {
+                ICredentialProviderEvents* ev = nullptr;
+                UINT_PTR ctx = 0;
+                EnterCriticalSection(&self->cs_);
+                if (self->events_) {
+                    ev = self->events_;
+                    ev->AddRef();
+                    ctx = self->adviseCtx_;
+                }
+                LeaveCriticalSection(&self->cs_);
+                if (ev) {
+                    ev->CredentialsChanged(ctx);
+                    ev->Release();
+                }
             }
         }
+        self->Release();
         return 0;
     }
 
     void StartPolling() {
         stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (stopEvent_) {
+            AddRef();
             pollThread_ = CreateThread(nullptr, 0, PollThreadProc, this, 0, nullptr);
+            if (!pollThread_) {
+                Release();
+            }
         }
     }
 
@@ -431,12 +460,13 @@ private:
 
     std::atomic<LONG> refCount_;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO usage_;
+    CRITICAL_SECTION cs_;
     ICredentialProviderEvents* events_;
     UINT_PTR adviseCtx_;
     HANDLE pollThread_;
     HANDLE stopEvent_;
     BrokerStatus cachedStatus_;
-    bool lastReady_;
+    std::atomic<bool> lastReady_;
 };
 
 HRESULT Tier2Provider_CreateInstance(REFIID riid, void** ppv) {

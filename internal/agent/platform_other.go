@@ -104,7 +104,7 @@ func UninstallService() error { return errWindowsOnly }
 func RunConsentUI(string, string, string, UIOptions, int) int { return 1 }
 
 // RunUnattendedUI is unsupported on non-Windows hosts.
-func RunUnattendedUI(string, string, string, time.Time, time.Time, int, int, UIOptions) int {
+func RunUnattendedUI(string, string, string, time.Time, time.Time, int, int, bool, UIOptions) int {
 	return 1
 }
 

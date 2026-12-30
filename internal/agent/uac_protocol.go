@@ -392,7 +392,7 @@ func isAllowedUACForegroundPath(exePath, systemRoot, desktopName string, allowLo
 		return isWinlogon && normExe == logonUIExe
 	}
 	consentExe := normSysRoot + "/system32/consent.exe"
-	if normExe == consentExe {
+	if normExe == consentExe && isWinlogon {
 		return true
 	}
 	credUIExe := normSysRoot + "/system32/credentialuibroker.exe"
@@ -434,6 +434,21 @@ func (a *Agent) handleUACStream(_ context.Context, stream net.Conn) {
 			OK:    false,
 			Code:  "ERR_BAD_REQUEST",
 			Error: "invalid UAC request payload",
+		})
+		return
+	}
+
+	a.mu.Lock()
+	hasActiveSession := a.activeSession != nil
+	a.mu.Unlock()
+	if !hasActiveSession && req.Op != protocol.UACOpStatus && req.Op != protocol.UACOpCancel {
+		if req.Credentials != nil {
+			req.Credentials.Password = ""
+		}
+		writeUACResp(stream, protocol.UACInjectionResponse{
+			OK:    false,
+			Code:  protocol.ErrCodeActiveSupportSessionRequired,
+			Error: "an active support session is required for UAC operations",
 		})
 		return
 	}
@@ -519,6 +534,17 @@ func (a *Agent) handleUACStream(_ context.Context, stream net.Conn) {
 				Error: "PAM username is required for username_and_password mode",
 			})
 			return
+		}
+		if req.LogonUIOnly && strings.TrimSpace(req.ExpectedUser) != "" {
+			activeUser, activeState := a.platform.GetActiveConsoleUser()
+			if !isUserSessionAllowedForGrant(req.ExpectedUser, activeUser, activeState) {
+				writeUACResp(stream, protocol.UACInjectionResponse{
+					OK:    false,
+					Code:  protocol.ErrCodeDifferentUserLoggedIn,
+					Error: "active console user does not match maintenance window approver",
+				})
+				return
+			}
 		}
 
 		a.mu.Lock()

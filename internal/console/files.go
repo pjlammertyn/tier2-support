@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +20,39 @@ import (
 	"tier2-support/internal/config"
 	"tier2-support/internal/protocol"
 )
+
+var windowsDrivePathRe = regexp.MustCompile(`^[A-Za-z]:([\\/].*)?$`)
+
+func validateEndpointLocalPath(raw string, allowEmpty bool) error {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		if allowEmpty {
+			return nil
+		}
+		return fmt.Errorf("path is required")
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return fmt.Errorf("path contains invalid control characters")
+		}
+	}
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`) {
+		return fmt.Errorf("UNC and device paths are not allowed")
+	}
+	if !windowsDrivePathRe.MatchString(p) {
+		return fmt.Errorf("path must be an absolute local drive path (e.g. C:\\Folder)")
+	}
+	rest := p[2:]
+	if strings.Contains(rest, ":") {
+		return fmt.Errorf("alternate data streams are not allowed")
+	}
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return fmt.Errorf("parent directory traversal ('..') is not allowed")
+		}
+	}
+	return nil
+}
 
 func (s *Server) openFileStreamAndCheck(
 	w http.ResponseWriter,
@@ -38,7 +73,11 @@ func (s *Server) openFileStreamAndCheck(
 		writeJSONError(w, http.StatusForbidden, "ERR_DEVICE_NOT_APPROVED", "device is not approved for file transfer")
 		return Machine{}, Policy{}, false
 	}
-	pol := s.store.GetEffectivePolicy(r.Context(), m.GroupName)
+	pol, err := s.store.GetEffectivePolicy(r.Context(), m.GroupName)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed loading effective policy")
+		return Machine{}, Policy{}, false
+	}
 	mode := pol.FileTransferMode
 	if mode == "" {
 		mode = "both"
@@ -128,7 +167,7 @@ func (u *uploadProgressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *Server) acquireFilePAM(
+func (s *Server) acquireAdminPAM(
 	w http.ResponseWriter,
 	r *http.Request,
 	id *Identity,
@@ -156,12 +195,55 @@ func (s *Server) acquireFilePAM(
 		case errors.Is(err, ErrPAMInvalidTarget):
 			writeJSONError(w, http.StatusBadRequest, "ERR_PAM_INVALID_TARGET", err.Error())
 		default:
-			slog.Warn("PAM credential acquisition failed for file transfer", "actor", subj, "error", err)
-			writeJSONError(w, http.StatusBadGateway, "ERR_PAM_UNAVAILABLE", err.Error())
+			slog.Warn("PAM credential acquisition failed", "actor", subj, "error", err)
+			writeJSONError(w, http.StatusBadGateway, "ERR_PAM_UNAVAILABLE", "PAM credential provider unavailable")
 		}
 		return nil, false
 	}
 	return lease, true
+}
+
+func (s *Server) acquireFilePAM(
+	w http.ResponseWriter,
+	r *http.Request,
+	id *Identity,
+	pol Policy,
+	machineID, totpCode, domain, username, password string,
+) (*PAMLease, bool, bool) {
+	if id == nil {
+		writeJSONError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
+		return nil, false, false
+	}
+	if id.Role != RoleAdmin {
+		_, hasActive, err := s.activeSupportSessionForMachine(r.Context(), machineID, id.Subject)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed checking active support session")
+			return nil, false, false
+		}
+		if !hasActive {
+			writeJSONError(w, http.StatusConflict, protocol.ErrCodeActiveSupportSessionRequired, "an active support session owned by you is required for technician file transfer")
+			return nil, false, false
+		}
+		return &PAMLease{Account: "interactive-user", Source: "user"}, true, true
+	}
+	if !pol.AllowElevatedTerminal {
+		_, hasActive, err := s.activeSupportSessionForMachine(r.Context(), machineID, id.Subject)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed checking active support session")
+			return nil, false, false
+		}
+		if !hasActive {
+			writeJSONError(w, http.StatusForbidden, "ERR_ELEVATED_FILE_TRANSFER_DISABLED", "elevated file transfer is disabled by policy; start an active support session to use user context")
+			return nil, false, false
+		}
+		return &PAMLease{Account: "interactive-user", Source: "user"}, true, true
+	}
+	if status, code, msg, ok := s.verifyStepUpTOTP(r.Context(), id, totpCode); !ok {
+		writeJSONError(w, status, code, msg)
+		return nil, false, false
+	}
+	lease, ok := s.acquireAdminPAM(w, r, id, domain, username, password)
+	return lease, false, ok
 }
 
 func (s *Server) handleManualPAMFailure(id *Identity, code string) {
@@ -212,16 +294,18 @@ func (s *Server) executeFileRPCWithPAM(
 	r *http.Request,
 	id *Identity,
 	machineID string,
-	domain, username, password string,
+	pol Policy,
+	totpCode, domain, username, password string,
 	baseReq protocol.FileTransferRequest,
 ) (protocol.FileTransferResponse, string, string, bool) {
 	for attempt := 0; attempt < 2; attempt++ {
-		lease, ok := s.acquireFilePAM(w, r, id, domain, username, password)
+		lease, userOnly, ok := s.acquireFilePAM(w, r, id, pol, machineID, totpCode, domain, username, password)
 		if !ok {
 			return protocol.FileTransferResponse{}, "", "", false
 		}
 		reqCopy := baseReq
-		if lease.Cred != nil {
+		reqCopy.UserContextOnly = userOnly
+		if !userOnly && lease.Cred != nil {
 			cp := *lease.Cred
 			reqCopy.Credentials = &cp
 		}
@@ -234,7 +318,8 @@ func (s *Server) executeFileRPCWithPAM(
 				reqCopy.Credentials.Password = ""
 			}
 			lease.Release()
-			writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", fmt.Sprintf("failed opening agent file stream: %v", err))
+			slog.Warn("failed opening agent file stream", "machine_id", machineID, "error", err)
+			writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", "failed opening endpoint file stream")
 			return protocol.FileTransferResponse{}, "", "", false
 		}
 		resp, err := callAgentFileRPC(stream, reqCopy)
@@ -244,7 +329,8 @@ func (s *Server) executeFileRPCWithPAM(
 		_ = stream.Close()
 		lease.Release()
 		if err != nil {
-			writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_FILE_RPC", err.Error())
+			slog.Warn("agent file RPC failed", "machine_id", machineID, "op", baseReq.Op, "error", err)
+			writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_FILE_RPC", "endpoint file operation failed")
 			return protocol.FileTransferResponse{}, "", "", false
 		}
 
@@ -269,12 +355,13 @@ func (s *Server) executeFileRPCWithPAM(
 }
 
 func (s *Server) handleListMachineFiles(w http.ResponseWriter, r *http.Request) {
-	s.doListMachineFiles(w, r, strings.TrimSpace(r.URL.Query().Get("path")), "", "", "")
+	s.doListMachineFiles(w, r, strings.TrimSpace(r.URL.Query().Get("path")), "", "", "", "")
 }
 
 func (s *Server) handleListMachineFilesPost(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path        string `json:"path"`
+		TOTPCode    string `json:"totp_code"`
 		PAMDomain   string `json:"pam_domain"`
 		PAMUsername string `json:"pam_username"`
 		PAMPassword string `json:"pam_password"`
@@ -284,17 +371,21 @@ func (s *Server) handleListMachineFilesPost(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer func() { req.PAMPassword = "" }()
-	s.doListMachineFiles(w, r, strings.TrimSpace(req.Path), req.PAMDomain, req.PAMUsername, req.PAMPassword)
+	s.doListMachineFiles(w, r, strings.TrimSpace(req.Path), req.TOTPCode, req.PAMDomain, req.PAMUsername, req.PAMPassword)
 }
 
-func (s *Server) doListMachineFiles(w http.ResponseWriter, r *http.Request, reqPath, pamDomain, pamUsername, pamPassword string) {
+func (s *Server) doListMachineFiles(w http.ResponseWriter, r *http.Request, reqPath, totpCode, pamDomain, pamUsername, pamPassword string) {
 	id, _ := IdentityFromContext(r.Context())
 	machineID := r.PathValue("id")
+	if err := validateEndpointLocalPath(reqPath, true); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_PATH", err.Error())
+		return
+	}
 	_, pol, ok := s.openFileStreamAndCheck(w, r, machineID, "")
 	if !ok {
 		return
 	}
-	resp, _, _, ok := s.executeFileRPCWithPAM(w, r, id, machineID, pamDomain, pamUsername, pamPassword, protocol.FileTransferRequest{
+	resp, _, _, ok := s.executeFileRPCWithPAM(w, r, id, machineID, pol, totpCode, pamDomain, pamUsername, pamPassword, protocol.FileTransferRequest{
 		Op:   protocol.FileOpList,
 		Path: reqPath,
 	})
@@ -334,6 +425,7 @@ func (s *Server) handleCreateMachineDir(w http.ResponseWriter, r *http.Request) 
 		Path        string `json:"path"`
 		TicketRef   string `json:"ticket_ref"`
 		Reason      string `json:"reason"`
+		TOTPCode    string `json:"totp_code"`
 		PAMDomain   string `json:"pam_domain"`
 		PAMUsername string `json:"pam_username"`
 		PAMPassword string `json:"pam_password"`
@@ -345,8 +437,8 @@ func (s *Server) handleCreateMachineDir(w http.ResponseWriter, r *http.Request) 
 	defer func() { req.PAMPassword = "" }()
 
 	req.Path = strings.TrimSpace(req.Path)
-	if req.Path == "" {
-		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_PATH", "directory path is required")
+	if err := validateEndpointLocalPath(req.Path, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_PATH", err.Error())
 		return
 	}
 	ticketRef, reason, valid := s.resolveOperationJustification(w, r, pol, m.ID, req.TicketRef, req.Reason, "either ticket_ref or reason is required for audited file transfers")
@@ -354,7 +446,7 @@ func (s *Server) handleCreateMachineDir(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resp, pamProv, pamAcct, ok := s.executeFileRPCWithPAM(w, r, id, machineID, req.PAMDomain, req.PAMUsername, req.PAMPassword, protocol.FileTransferRequest{
+	resp, pamProv, pamAcct, ok := s.executeFileRPCWithPAM(w, r, id, machineID, pol, req.TOTPCode, req.PAMDomain, req.PAMUsername, req.PAMPassword, protocol.FileTransferRequest{
 		Op:   protocol.FileOpMkdir,
 		Path: req.Path,
 	})
@@ -427,10 +519,11 @@ func (s *Server) handleUploadMachineFile(w http.ResponseWriter, r *http.Request)
 	}
 
 	destDir := strings.TrimSpace(r.FormValue("dest_dir"))
-	if destDir == "" {
-		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_PATH", "dest_dir is required")
+	if err := validateEndpointLocalPath(destDir, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_PATH", err.Error())
 		return
 	}
+	totpCode := strings.TrimSpace(r.FormValue("totp_code"))
 	ticketRef, reason, valid := s.resolveOperationJustification(w, r, pol, m.ID, r.FormValue("ticket_ref"), r.FormValue("reason"), "either ticket_ref or reason is required for audited file transfers")
 	if !valid {
 		return
@@ -512,7 +605,7 @@ func (s *Server) handleUploadMachineFile(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		emit("authenticating", 0, written, "Acquiring PAM credentials and opening endpoint tunnel…", "")
-		lease, ok := s.acquireFilePAM(w, r, id, pamDomain, pamUsername, pamPassword)
+		lease, userOnly, ok := s.acquireFilePAM(w, r, id, pol, machineID, totpCode, pamDomain, pamUsername, pamPassword)
 		if !ok {
 			emit("failed", 0, written, "", "PAM credential acquisition failed")
 			return
@@ -523,25 +616,27 @@ func (s *Server) handleUploadMachineFile(w http.ResponseWriter, r *http.Request)
 		stream, sErr := s.hub.OpenSubStream(machineID, protocol.StreamMagicFileTransfer)
 		if sErr != nil {
 			lease.Release()
-			emit("failed", 0, written, "", sErr.Error())
-			writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", sErr.Error())
+			slog.Warn("failed opening upload tunnel", "machine_id", machineID, "error", sErr)
+			emit("failed", 0, written, "", "failed opening endpoint tunnel")
+			writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", "failed opening endpoint file stream")
 			return
 		}
 
 		var credsCopy *protocol.PAMCredentials
-		if lease.Cred != nil {
+		if !userOnly && lease.Cred != nil {
 			cp := *lease.Cred
 			credsCopy = &cp
 		}
 		reqEnv, mErr := protocol.NewEnvelope("FILE_REQ", "", protocol.FileTransferRequest{
-			Op:             protocol.FileOpUpload,
-			DestDir:        destDir,
-			Filename:       filename,
-			Size:           written,
-			ExpectedSHA256: sumHex,
-			MaxBytes:       maxBytes,
-			Overwrite:      overwrite,
-			Credentials:    credsCopy,
+			Op:              protocol.FileOpUpload,
+			DestDir:         destDir,
+			Filename:        filename,
+			Size:            written,
+			ExpectedSHA256:  sumHex,
+			MaxBytes:        maxBytes,
+			Overwrite:       overwrite,
+			UserContextOnly: userOnly,
+			Credentials:     credsCopy,
 		})
 		if credsCopy != nil {
 			credsCopy.Password = ""
@@ -707,21 +802,12 @@ func (s *Server) handleUploadMachineFile(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, rec)
 }
 
-func (s *Server) handleDownloadMachineFile(w http.ResponseWriter, r *http.Request) {
-	s.doDownloadMachineFile(
-		w, r,
-		strings.TrimSpace(r.URL.Query().Get("path")),
-		r.URL.Query().Get("ticket_ref"),
-		r.URL.Query().Get("reason"),
-		"", "", "",
-	)
-}
-
 func (s *Server) handleDownloadMachineFilePost(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path        string `json:"path"`
 		TicketRef   string `json:"ticket_ref"`
 		Reason      string `json:"reason"`
+		TOTPCode    string `json:"totp_code"`
 		PAMDomain   string `json:"pam_domain"`
 		PAMUsername string `json:"pam_username"`
 		PAMPassword string `json:"pam_password"`
@@ -731,13 +817,13 @@ func (s *Server) handleDownloadMachineFilePost(w http.ResponseWriter, r *http.Re
 		return
 	}
 	defer func() { req.PAMPassword = "" }()
-	s.doDownloadMachineFile(w, r, strings.TrimSpace(req.Path), req.TicketRef, req.Reason, req.PAMDomain, req.PAMUsername, req.PAMPassword)
+	s.doDownloadMachineFile(w, r, strings.TrimSpace(req.Path), req.TicketRef, req.Reason, req.TOTPCode, req.PAMDomain, req.PAMUsername, req.PAMPassword)
 }
 
 func (s *Server) doDownloadMachineFile(
 	w http.ResponseWriter,
 	r *http.Request,
-	remotePath, rawTicketRef, rawReason, pamDomain, pamUsername, pamPassword string,
+	remotePath, rawTicketRef, rawReason, totpCode, pamDomain, pamUsername, pamPassword string,
 ) {
 	id, _ := IdentityFromContext(r.Context())
 	machineID := r.PathValue("id")
@@ -746,8 +832,8 @@ func (s *Server) doDownloadMachineFile(
 		return
 	}
 
-	if remotePath == "" {
-		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_PATH", "parameter 'path' is required")
+	if err := validateEndpointLocalPath(remotePath, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ERR_INVALID_PATH", err.Error())
 		return
 	}
 	ticketRef, reason, valid := s.resolveOperationJustification(w, r, pol, m.ID, rawTicketRef, rawReason, "either ticket_ref or reason is required for audited file transfers")
@@ -769,8 +855,8 @@ func (s *Server) doDownloadMachineFile(
 		pamAcct string
 	)
 	for attempt := 0; attempt < 2; attempt++ {
-		var lOk bool
-		lease, lOk = s.acquireFilePAM(w, r, id, pamDomain, pamUsername, pamPassword)
+		var lOk, userOnly bool
+		lease, userOnly, lOk = s.acquireFilePAM(w, r, id, pol, machineID, totpCode, pamDomain, pamUsername, pamPassword)
 		if !lOk {
 			return
 		}
@@ -781,21 +867,23 @@ func (s *Server) doDownloadMachineFile(
 		stream, sErr = s.hub.OpenSubStream(machineID, protocol.StreamMagicFileTransfer)
 		if sErr != nil {
 			lease.Release()
-			writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", sErr.Error())
+			slog.Warn("failed opening download tunnel", "machine_id", machineID, "error", sErr)
+			writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_OPEN", "failed opening endpoint file stream")
 			return
 		}
 
 		var credsCopy *protocol.PAMCredentials
-		if lease.Cred != nil {
+		if !userOnly && lease.Cred != nil {
 			cp := *lease.Cred
 			credsCopy = &cp
 		}
 		var rErr error
 		resp, rErr = callAgentFileRPC(stream, protocol.FileTransferRequest{
-			Op:          protocol.FileOpDownload,
-			Path:        remotePath,
-			MaxBytes:    maxBytes,
-			Credentials: credsCopy,
+			Op:              protocol.FileOpDownload,
+			Path:            remotePath,
+			MaxBytes:        maxBytes,
+			UserContextOnly: userOnly,
+			Credentials:     credsCopy,
 		})
 		if credsCopy != nil {
 			credsCopy.Password = ""
@@ -803,7 +891,8 @@ func (s *Server) doDownloadMachineFile(
 		if rErr != nil {
 			_ = stream.Close()
 			lease.Release()
-			writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_FILE_RPC", rErr.Error())
+			slog.Warn("agent file download RPC failed", "machine_id", machineID, "error", rErr)
+			writeJSONError(w, http.StatusBadGateway, "ERR_AGENT_FILE_RPC", "endpoint file operation failed")
 			return
 		}
 
@@ -872,7 +961,8 @@ func (s *Server) doDownloadMachineFile(
 	hasher := sha256.New()
 	received, err := io.CopyN(io.MultiWriter(tmp, hasher), stream, resp.Size)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_READ", fmt.Sprintf("incomplete download stream: %v", err))
+		slog.Warn("incomplete download stream", "machine_id", machineID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "ERR_TUNNEL_READ", "incomplete download stream from endpoint")
 		return
 	}
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
@@ -927,7 +1017,11 @@ func (s *Server) doDownloadMachineFile(
 	_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "FILE_DOWNLOAD", m.ID, ticketRef, auditMeta)
 
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, strings.ReplaceAll(filename, `"`, "_")))
+	if disp := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); disp != "" {
+		w.Header().Set("Content-Disposition", disp)
+	} else {
+		w.Header().Set("Content-Disposition", "attachment")
+	}
 	w.Header().Set("Content-Length", strconv.FormatInt(received, 10))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-File-SHA256", actualSHA)
