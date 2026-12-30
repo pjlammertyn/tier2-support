@@ -16,7 +16,7 @@ import (
 	"tier2-support/internal/protocol"
 )
 
-// Policy defines CyFun session, consent, ticket, enrollment, terminal, and file transfer controls.
+// Policy defines session, consent, ticket, enrollment, terminal, and file transfer controls.
 type Policy struct {
 	ID                            string    `json:"id"`
 	Name                          string    `json:"name"`

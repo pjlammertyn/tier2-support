@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	// TailRemoteLoopbackHost enforces loopback-only binding per CyFun PR.PS.
+	// TailRemoteLoopbackHost enforces loopback-only binding.
 	TailRemoteLoopbackHost = "127.0.0.1"
 	// TailRemoteLoopbackPort is the fixed local TailHTTP port.
 	TailRemoteLoopbackPort = 7444

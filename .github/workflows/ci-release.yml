@@ -1,0 +1,407 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      push_containers:
+        description: "Build and push tier2-console container to ghcr.io"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tier2-support-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  web:
+    name: Frontend Typecheck & Build (Lit / Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install, typecheck & build frontend
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck
+          npm run build
+
+      - name: Upload built frontend bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: web/dist
+          include-hidden-files: true
+          retention-days: 1
+
+  fast:
+    name: Go Build, Vet & Tests (Linux + Windows Cross-Vet)
+    needs: [web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+
+      - name: Download built frontend bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: internal/console/web/dist
+
+      - name: Verify module checksums
+        run: go mod verify
+
+      - name: Go vet (Linux & Windows)
+        run: |
+          CGO_ENABLED=0 go vet -mod=readonly ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -mod=readonly ./...
+
+      - name: Build static binaries (CGO_ENABLED=0)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -o /dev/null ./cmd/tier2-console
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -o /dev/null ./cmd/tier2-agent
+
+      - name: Unit tests with race detector and coverage
+        run: |
+          go test -mod=readonly -race -count=1 -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -n 1
+
+  security:
+    name: Security Scans & SBOMs (govulncheck, gosec, npm audit)
+    needs: [web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Download built frontend bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: internal/console/web/dist
+
+      - name: Run govulncheck (Linux & Windows)
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          GOOS=windows GOARCH=amd64 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Run gosec (SARIF)
+        run: |
+          mkdir -p sboms
+          go run github.com/securego/gosec/v2/cmd/gosec@v2.31.0 -quiet -exclude-generated -no-fail -fmt sarif -out sboms/gosec.sarif ./cmd/... ./internal/...
+
+      - name: Audit web production dependencies
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Generate Node SBOM (CycloneDX)
+        run: |
+          mkdir -p sboms
+          (cd web && npm sbom --package-lock-only --sbom-format=cyclonedx) > sboms/sbom-node-web.cdx.json
+
+      - name: Generate Go SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: "v0.77.0"
+          scan-type: "fs"
+          scan-ref: "."
+          skip-dirs: "web,site,.agents"
+          format: "cyclonedx"
+          output: "sboms/sbom-go.cdx.json"
+          exit-code: "0"
+
+      - name: Verify source SBOMs
+        run: |
+          node -e '
+            const fs = require("fs");
+            for (const f of ["sboms/sbom-go.cdx.json", "sboms/sbom-node-web.cdx.json"]) {
+              const bom = JSON.parse(fs.readFileSync(f, "utf8"));
+              if (bom.bomFormat !== "CycloneDX" || !Array.isArray(bom.components) || bom.components.length === 0) {
+                throw new Error(`Invalid or empty SBOM: ${f}`);
+              }
+              console.log(`${f}: ${bom.bomFormat} ${bom.specVersion} (${bom.components.length} components)`);
+            }
+          '
+
+      - name: Upload Go & Node SBOMs and gosec SARIF
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sboms-source
+          path: sboms/*
+          retention-days: 90
+
+  containers:
+    name: Build, Scan & Push ghcr.io (tier2-console)
+    needs: [fast, web, security]
+    if: github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.push_containers == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute image name & tags
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          IMAGE=$(printf '%s' "ghcr.io/${OWNER}/tier2-console" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA="${SHA:0:8}"
+          STAGING_TAG="${IMAGE}:scan-${SHORT_SHA}-${GITHUB_RUN_ID}"
+          TAGS="${IMAGE}:${SHORT_SHA}"
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAGS="${TAGS}"$'\n'"${IMAGE}:${REF_NAME}"$'\n'"${IMAGE}:latest"
+          elif [ "$REF_NAME" = "main" ]; then
+            TAGS="${TAGS}"$'\n'"${IMAGE}:edge"
+          fi
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "staging_tag=${STAGING_TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push candidate image for Trivy scan
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: Containerfile
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: ${{ steps.meta.outputs.staging_tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.ref.name=${{ github.ref_name }}
+          cache-from: type=gha,scope=tier2-console
+          cache-to: type=gha,mode=max,scope=tier2-console
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: "v0.77.0"
+          image-ref: "${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
+          format: "table"
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Generate container SBOM
+        run: |
+          mkdir -p sboms
+          trivy image --format cyclonedx --output "sboms/sbom-container-tier2-console.cdx.json" "${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
+          jq -e '.bomFormat == "CycloneDX" and (.components | length) > 0' "sboms/sbom-container-tier2-console.cdx.json" >/dev/null
+          jq -r '"sbom-container-tier2-console.cdx.json: \(.bomFormat) \(.specVersion) (\(.components | length) components)"' "sboms/sbom-container-tier2-console.cdx.json"
+
+      - name: Upload container SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-container-tier2-console
+          path: sboms/sbom-container-tier2-console.cdx.json
+          retention-days: 90
+
+      - name: Promote scanned digest to release tags
+        env:
+          IMAGE_REF: "${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            docker buildx imagetools create -t "$tag" "$IMAGE_REF"
+          done <<< "$TAGS"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign image with Cosign (keyless)
+        env:
+          IMAGE_REF: "${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}"
+        run: cosign sign --yes "${IMAGE_REF}"
+
+  package:
+    name: Package Release Binaries
+    needs: [fast, web, security]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAILREMOTE_REPO: "LewisOrton/tailremote"
+      TAILREMOTE_PINNED_VERSION: "2.1.0"
+      TAILREMOTE_PINNED_ZIP_SHA256: "67fe36f4b7b845783349549b4cbf426e1db182439bc975a5def16dafd417dab6"
+      TAILREMOTE_PINNED_SHA256: "907809f023328f46167957911692563682f656bcf1f54c932d791218c419c904e"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+
+      - name: Download built frontend bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: internal/console/web/dist
+
+      - name: Fetch & verify pinned TailRemote assets
+        run: |
+          mkdir -p cmd/tier2-agent/assets dist
+          curl -fsSL "https://github.com/${TAILREMOTE_REPO}/releases/download/v${TAILREMOTE_PINNED_VERSION}/TailRemote-windows-x64.zip" -o tailremote.zip
+          echo "${TAILREMOTE_PINNED_ZIP_SHA256}  tailremote.zip" | sha256sum -c -
+          unzip -p tailremote.zip TailRemote/TailRemote.exe > cmd/tier2-agent/assets/tailremote.exe
+          mkdir -p /tmp/tr-unpack
+          unzip -q -o tailremote.zip "TailRemote/[Ww]eb/*" -d /tmp/tr-unpack
+          cp -r /tmp/tr-unpack/TailRemote/* cmd/tier2-agent/assets/
+          rm -rf /tmp/tr-unpack tailremote.zip
+          echo "${TAILREMOTE_PINNED_SHA256}  cmd/tier2-agent/assets/tailremote.exe" | sha256sum -c -
+
+      - name: Build static binaries (CGO_ENABLED=0)
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -mod=readonly -trimpath -ldflags="-s -w" \
+            -o dist/tier2-console-linux-amd64 ./cmd/tier2-console
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -mod=readonly -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
+            -o dist/tier2-agent-windows-amd64.exe ./cmd/tier2-agent
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Checksums & Cosign signature
+        run: |
+          (cd dist && sha256sum * > checksums.txt)
+          cosign sign-blob --yes \
+            --bundle dist/checksums.txt.sigstore.json \
+            dist/checksums.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tier2-support-binaries
+          path: dist/
+
+  publish:
+    name: Publish GitHub Release
+    needs: [package, containers]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tier2-support-binaries
+          path: artifacts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-container-tier2-console
+          path: artifacts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms-source
+          path: artifacts
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+
+  nightly:
+    name: Nightly Matrix (${{ matrix.os }})
+    needs: [web]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+
+      - name: Download built frontend bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: internal/console/web/dist
+
+      - name: Build and test
+        shell: bash
+        run: |
+          go mod verify
+          CGO_ENABLED=0 go build -mod=readonly -trimpath ./...
+          CGO_ENABLED=0 go test -mod=readonly -count=1 ./...
+
+      - name: Govulncheck (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

@@ -50,7 +50,7 @@ func (s *Server) handleUpdateMachineMetadata(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed reading machine")
 		return
 	}
-	// Group reassignment changes the effective CyFun policy; restrict it strictly to administrators.
+	// Group reassignment changes the effective security policy; restrict it strictly to administrators.
 	reqGroup := strings.TrimSpace(req.GroupName)
 	if id.Role != RoleAdmin && !strings.EqualFold(reqGroup, strings.TrimSpace(existing.GroupName)) {
 		writeJSONError(w, http.StatusForbidden, "ERR_FORBIDDEN", "only administrators may change a device's policy group")

@@ -268,7 +268,7 @@ export class PoliciesView extends SignalWatcher(LitElement) {
 
     return html`
       <div class="hdr">
-        <h1>CyFun Policies &amp; Strategies</h1>
+        <h1>Policies &amp; Strategies</h1>
         <div style="display:flex;gap:0.5rem;">
           <button type="button" class="primary" @click=${() => this.startNewGroupPolicy()}>+ Add Group Policy</button>
           <button type="button" ?disabled=${this.loading} @click=${() => this.reload()}>

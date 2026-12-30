@@ -142,7 +142,7 @@ func InstallService(exePath, configPath string) error {
 
 	s, err := m.CreateService(ServiceName, exePath, mgr.Config{
 		DisplayName: "Tier2 Support Remote Orchestrator",
-		Description: "CyFun-conformant on-demand remote support orchestration service.",
+		Description: "Security-hardened on-demand remote support orchestration service.",
 		StartType:   mgr.StartAutomatic,
 	}, "run", "--config", configPath)
 	if err != nil {

@@ -61,7 +61,7 @@ type AgentPolicyConfig struct {
 	MaxUserWindowHours                  int `toml:"max_user_window_hours"`
 }
 
-// DefaultAgentConfig returns an AgentConfig initialized with CyFun-conformant defaults.
+// DefaultAgentConfig returns an AgentConfig initialized with hardened defaults.
 func DefaultAgentConfig() *AgentConfig {
 	return &AgentConfig{
 		Console: AgentConsoleConfig{

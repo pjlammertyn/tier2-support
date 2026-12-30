@@ -196,7 +196,7 @@ type UnattendedConfig struct {
 	RequireTicketRef           bool `toml:"require_ticket_ref"`
 }
 
-// DefaultConsoleConfig returns a ConsoleConfig populated with CyFun-conformant defaults.
+// DefaultConsoleConfig returns a ConsoleConfig populated with hardened defaults.
 func DefaultConsoleConfig() *ConsoleConfig {
 	return &ConsoleConfig{
 		Server: ServerConfig{

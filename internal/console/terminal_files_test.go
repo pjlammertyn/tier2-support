@@ -464,7 +464,7 @@ func TestFileTransferEndToEndAuditSHA256AndPolicy(t *testing.T) {
 	})
 
 	// 1. Upload file via multipart/form-data.
-	payload := []byte("CyFun audited diagnostic configuration payload v1")
+	payload := []byte("Audited diagnostic configuration payload v1")
 	sumBytes := sha256.Sum256(payload)
 	expectedSHA := hex.EncodeToString(sumBytes[:])
 

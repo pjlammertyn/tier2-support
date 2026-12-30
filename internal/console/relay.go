@@ -708,7 +708,7 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 		return
 	}
 
-	// Block TailRemote's built-in file transfer endpoints per CyFun policy so every
+	// Block TailRemote's built-in file transfer endpoints by policy so every
 	// file movement passes through the Console's audited File Transfer tab.
 	if subPath == "/api/files" || strings.HasPrefix(subPath, "/api/files/") {
 		if rl.store != nil {
@@ -716,14 +716,14 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 				"session_id": sessionID,
 				"sub_path":   subPath,
 				"method":     r.Method,
-				"reason":     "disabled_by_cyfun_policy",
+				"reason":     "disabled_by_policy",
 			})
 		}
 		writeJSONError(
 			w,
 			http.StatusForbidden,
 			"ERR_TAILREMOTE_FILE_TRANSFER_DISABLED",
-			"TailRemote built-in file transfer is disabled by CyFun policy; use the audited File Transfer tab in the Console.",
+			"TailRemote built-in file transfer is disabled by policy; use the audited File Transfer tab in the Console.",
 		)
 		return
 	}

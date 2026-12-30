@@ -58,7 +58,7 @@ variables:
 secret_detection:
   <<: *standard_rules
 
-# 1. Supply Chain, Dependency & Static Security Analysis (CyFun PR.PS / DE.CM)
+# 1. Supply Chain, Dependency & Static Security Analysis
 go-vuln-and-sast:
   stage: security-supply-chain
   image: $GO_IMAGE

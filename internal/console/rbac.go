@@ -341,7 +341,7 @@ func (sm *SessionManager) verifyToken(val string) (string, bool) {
 	return parts[0], true
 }
 
-// SecurityHeaders adds CyFun PR.PS HTTP security headers to Console responses.
+// SecurityHeaders adds HTTP security headers to Console responses.
 func SecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")

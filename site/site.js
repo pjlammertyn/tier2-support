@@ -21,7 +21,7 @@
     {
       src: 'assets/screenshots/policies.png',
       url: 'console.internal.lan — Policies',
-      title: 'CyFun® Policies & Strategies',
+      title: 'Policies & Strategies',
       desc: 'Configure consent timeouts, max session lengths, ticket regex gates, SYSTEM fallback, remote UAC control, managed terminal privileges, and file transfer caps per group.',
     },
     {

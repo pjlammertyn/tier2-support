@@ -1,8 +1,8 @@
 # Tier2 Support (`tier2-support`)
 
-**A security-focused, self-hosted remote helpdesk console and relay for [TailRemote](https://github.com/LewisOrton/tailremote) — built like [CortenDesk](https://github.com/marcpope/cortendesk), hardened for multi-VLAN enterprise networks and aligned with CyFun® 2025.**
+**A security-focused, self-hosted remote helpdesk console and relay for [TailRemote](https://github.com/LewisOrton/tailremote) — built like [CortenDesk](https://github.com/marcpope/cortendesk), hardened for multi-VLAN enterprise networks.**
 
-[Website (GitHub Pages)](https://pjlammertyn.github.io/tier2-support/) · [Architecture](docs/architecture.md) · [Security & CyFun® 2025](docs/security-compliance.md) · [API Reference](docs/api-reference.md) · [Deployment](docs/deployment.md)
+[Website (GitHub Pages)](https://pjlammertyn.github.io/tier2-support/) · [Architecture](docs/architecture.md) · [Security](docs/security-compliance.md) · [API Reference](docs/api-reference.md) · [Deployment](docs/deployment.md)
 
 <img width="100%" alt="Tier2 Support Central Management Console overview showing KPIs, 14-day support sessions chart, platform distribution, and recent fleet sessions" src="site/assets/screenshots/overview.png" />
 
@@ -25,7 +25,7 @@ Where [CortenDesk](https://github.com/marcpope/cortendesk) provides a sleek web 
   </tr>
   <tr>
     <td width="50%">
-      <a href="site/assets/screenshots/policies.png"><img src="site/assets/screenshots/policies.png" alt="CyFun Policies and Strategies configuration" /></a>
+      <a href="site/assets/screenshots/policies.png"><img src="site/assets/screenshots/policies.png" alt="Policies and Strategies configuration" /></a>
       <br /><sub><strong>Policies &amp; Strategies</strong> — consent timeouts, ticket regex gates, PAM shells, and file transfer caps.</sub>
     </td>
     <td width="50%">
@@ -80,7 +80,7 @@ Where [CortenDesk](https://github.com/marcpope/cortendesk) provides a sleek web 
 | **Unattended governance** | Persistent password or approval toggle | Dual Console + Agent anti-self-approval, editable windows, Approving-User Guard |
 | **PAM & UAC elevation** | Service / local admin execution | OpenBao LDAP `static-cred` or Manual PAM + `T2UA` Winlogon injection |
 | **Audit & containment** | Database audit log + CSV/JSON | SHA-256 hash-chained ledger, Syslog-TLS SIEM, global Emergency Kill-Switch |
-| **Compliance alignment** | General self-hosted operations | Aligned with **CCB CyFun® 2025** (Basic / Important / Essential) |
+| **Security governance** | Basic role & access toggles | Policy engine, ticket regex gates, enrollment approval, per-group controls |
 | **Runtime footprint** | PHP/Laravel + nginx + php-fpm + ID/relay server | Single static Go binary + embedded Lit v3 SPA + SQLite WAL (distroless) |
 
 ## Inter-VLAN 2-Port Firewall Matrix
@@ -153,7 +153,7 @@ See [Deployment Guide](docs/deployment.md) for remote WinRM rollout (`deploy-end
 | :--- | :--- |
 | [Project Website (`site/`)](https://pjlammertyn.github.io/tier2-support/) | GitHub Pages site with features, screenshot gallery, comparison, and quick-start |
 | [Architecture](docs/architecture.md) | System topology, 2-port firewall matrix, URL rewriting, `T2SP` wire protocol, and sequence diagrams |
-| [Security & CyFun® 2025](docs/security-compliance.md) | Control mapping, OIDC/AD RBAC, anti-self-approval, PAM/UAC, kill-switch, and audit chain |
+| [Security](docs/security-compliance.md) | Control mapping, OIDC/AD RBAC, anti-self-approval, PAM/UAC, kill-switch, and audit chain |
 | [API & Wire Reference](docs/api-reference.md) | REST, Auth, WebSocket, `/viewer/{session_id}/*` proxy, and `yamux` Stream 1 reference |
 | [Development & Debugging](docs/development.md) | Local Go/Vite build & test workflow, Varlock/`fnox` secrets, and `.vscode/` debug configs |
 | [Configuration & Deployment](docs/deployment.md) | TOML/`TIER2_*` env vars, PAM/OpenBao, rootless Podman, and Windows endpoint rollout |

@@ -42,7 +42,7 @@ type binaryGateSpec struct {
 }
 
 // RegisterIntegrityGate pins expected SHA-256 and Authenticode thumbprint for an executable path
-// so RunInActiveUserSession enforces PR.DS-06 before spawning any process in WinSta0\Default.
+// so RunInActiveUserSession enforces binary integrity verification before spawning any process in WinSta0\Default.
 func RegisterIntegrityGate(exePath, expectedSHA256, expectedThumbprint string) {
 	integrityGateMu.Lock()
 	defer integrityGateMu.Unlock()

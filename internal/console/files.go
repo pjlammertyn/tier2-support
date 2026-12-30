@@ -83,7 +83,7 @@ func (s *Server) openFileStreamAndCheck(
 		mode = "both"
 	}
 	if mode == "disabled" {
-		writeJSONError(w, http.StatusForbidden, "ERR_FILE_TRANSFER_DISABLED", "file transfer is disabled by CyFun policy")
+		writeJSONError(w, http.StatusForbidden, "ERR_FILE_TRANSFER_DISABLED", "file transfer is disabled by policy")
 		return Machine{}, Policy{}, false
 	}
 	switch needDirection {

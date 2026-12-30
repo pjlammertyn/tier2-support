@@ -745,7 +745,7 @@ func (a *Agent) handleStartSession(ctx context.Context, reqID string, cmd protoc
 		a.mu.Unlock()
 	}()
 
-	// Binary Integrity Gate (CyFun PR.DS-06).
+	// Binary Integrity Gate.
 	if err := a.platform.VerifyTailRemote(a.cfg.TailRemote.BinPath, a.cfg.TailRemote.ExpectedSHA256, a.cfg.TailRemote.ExpectedSignerThumbprint); err != nil {
 		slog.Debug("agent integrity gate failed", "session_id", cmd.SessionID, "error", err)
 		a.sendEvent(protocol.MsgIntegrityViolation, reqID, protocol.IntegrityViolationEvent{

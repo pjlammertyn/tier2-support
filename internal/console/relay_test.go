@@ -266,7 +266,7 @@ func TestViewerTokenInjection(t *testing.T) {
 	dlRec := httptest.NewRecorder()
 	relay.ServeViewer(dlRec, dlReq, &Identity{Subject: "tech1", Role: RoleTechnician})
 	if dlRec.Code != http.StatusForbidden || !strings.Contains(dlRec.Body.String(), "ERR_TAILREMOTE_FILE_TRANSFER_DISABLED") {
-		t.Fatalf("expected /api/files/download to be blocked by CyFun policy; status=%d body=%s", dlRec.Code, dlRec.Body.String())
+		t.Fatalf("expected /api/files/download to be blocked by policy; status=%d body=%s", dlRec.Code, dlRec.Body.String())
 	}
 }
 

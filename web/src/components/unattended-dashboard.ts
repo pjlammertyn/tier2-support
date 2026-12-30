@@ -303,7 +303,7 @@ export class UnattendedDashboard extends SignalWatcher(LitElement) {
                 <input
                   class="grow"
                   required
-                  placeholder="Mandatory CyFun justification (e.g. Unattended kiosk server)"
+                  placeholder="Mandatory justification (e.g. Unattended kiosk server)"
                   .value=${this.justification}
                   @input=${(e: Event) => (this.justification = (e.target as HTMLInputElement).value)}
                 />

@@ -179,7 +179,7 @@ You can also pass `-EnrollmentToken` or `-ConsoleSqliteDbPath`, plus `-FetchTail
 
 ### Windows Endpoint Firewall Rules (Inbound & Outbound)
 
-To enforce a zero-inbound attack surface on managed Windows endpoints (`CyFun PR.PS`), `tier2-agent.exe` and `scripts/deploy-endpoint.ps1` manage Windows Firewall rules automatically as follows:
+To enforce a zero-inbound attack surface on managed Windows endpoints, `tier2-agent.exe` and `scripts/deploy-endpoint.ps1` manage Windows Firewall rules automatically as follows:
 
 #### Inbound Rules Managed Automatically
 

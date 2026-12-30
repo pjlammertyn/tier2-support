@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Deploys the CyFun-conformant Tier2 Support Windows Service (Tier2SupportAgent) with embedded TailRemote.
+    Deploys the Tier2 Support Windows Service (Tier2SupportAgent) with embedded TailRemote.
 .DESCRIPTION
     1. Installs tier2-agent.exe (containing embedded tailremote.exe) to C:\Program Files\Tier2Support\
     2. Extracts and verifies embedded tailremote.exe (SHA-256 + Authenticode signature)
@@ -222,7 +222,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "Failed to extract embedded tailremote.exe (exit code $LASTEXITCODE)."
 }
 
-# Verify Authenticode signature & thumbprint (CyFun PR.DS-06)
+# Verify Authenticode signature & thumbprint
 $sig = Get-AuthenticodeSignature -FilePath $TailRemoteExe
 if ($sig.Status -ne "Valid") {
     Remove-Item -Path $TailRemoteExe -Force
@@ -245,7 +245,7 @@ Get-NetFirewallRule -Name $FirewallRuleName -ErrorAction SilentlyContinue |
 New-NetFirewallRule `
     -Name $FirewallRuleName `
     -DisplayName "Tier2 Support - Block TailRemote Inbound" `
-    -Description "Blocks all inbound network connections to tailremote.exe (CyFun PR.PS zero inbound surface; loopback relay via Tier2SupportAgent only)." `
+    -Description "Blocks all inbound network connections to tailremote.exe (zero inbound surface; loopback relay via Tier2SupportAgent only)." `
     -Direction Inbound `
     -Action Block `
     -Program $TailRemoteExe `
@@ -360,7 +360,7 @@ if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
         -Name $ServiceName `
         -BinaryPathName "`"$AgentExePath`" run --config `"$ConfigTomlPath`"" `
         -DisplayName "Tier2 Support Remote Orchestrator" `
-        -Description "CyFun-conformant on-demand remote support orchestration service." `
+        -Description "Security-hardened on-demand remote support orchestration service." `
         -StartupType Automatic | Out-Null
 }
 

@@ -614,7 +614,7 @@ export class DeviceTerminalTab extends SignalWatcher(LitElement) {
             ${this.expiresAt ? html`<span>Expires: ${new Date(this.expiresAt).toLocaleTimeString()}</span>` : nothing}
           </div>
           <div style="display:flex;align-items:center;gap:0.5rem;">
-            <span>CyFun: All executed commands are redacted and hash-chained in Audit Log</span>
+            <span>Audit: All executed commands are redacted and hash-chained in Audit Log</span>
             <button type="button" style="padding:0.2rem 0.5rem;font-size:0.74rem;" @click=${() => (this.outputText = '')}>
               Clear
             </button>

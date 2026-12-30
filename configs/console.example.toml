@@ -86,7 +86,7 @@ bind_dn = "CN=svc-tier2-ldap,OU=ServiceAccounts,DC=corp,DC=lan"
 bind_password = "" # Inject via TIER2_AUTH_AD_BIND_PASSWORD
 user_filter = "(&(objectCategory=person)(objectClass=user)(sAMAccountName=%s))"
 resolve_nested_groups = true # Uses OID 1.2.840.113556.1.4.1941 (LDAP_MATCHING_RULE_IN_CHAIN)
-require_totp_stepup = true   # Enforces local WebAuthn/TOTP second factor for direct AD logins (CyFun PR.AA)
+require_totp_stepup = true   # Enforces local WebAuthn/TOTP second factor for direct AD logins
 
 [rbac]
 # Precedence order: admin > technician > auditor
