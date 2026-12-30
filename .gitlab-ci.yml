@@ -15,7 +15,6 @@ stages:
   - build
   - container-scan
   - upstream-watch
-  - report-security
 
 variables:
   # Digest-pinned container images (with exact version tags in comments for auditability)
@@ -247,24 +246,3 @@ check-upstream-tailremote:
       - SHA256SUMS-*.txt
       - upstream-release.env
     expire_in: 14 days
-
-# 6. Automated GitLab Security Issue Creator, Resolver & Container Rebuild Trigger
-create-security-issues:
-  stage: report-security
-  image: $NODE_IMAGE
-  when: always
-  needs:
-    - job: go-vuln-and-sast
-      artifacts: true
-    - job: trivy-cve-scan
-      artifacts: true
-    - job: check-upstream-tailremote
-      artifacts: true
-      optional: true
-  variables:
-    NODE_EXTRA_CA_CERTS: "$CI_SERVER_TLS_CA_FILE"
-  script:
-    - node .gitlab/create-cve-issues.mjs
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
-    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH || $CI_COMMIT_REF_NAME == "main")'
