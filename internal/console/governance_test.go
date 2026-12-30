@@ -5,11 +5,15 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -482,4 +486,149 @@ func TestGovernanceDiagnosticsAndDeployment(t *testing.T) {
 	if !strings.Contains(caPEM, "BEGIN CERTIFICATE") || strings.Contains(caPEM, "PRIVATE KEY") {
 		t.Fatalf("unexpected CA cert response: %s", caPEM)
 	}
+}
+
+func makeSelfSignedClientCertForTest(t *testing.T, cn string) (*x509.Certificate, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(100),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	sum := sha256.Sum256(der)
+	return cert, hex.EncodeToString(sum[:])
+}
+
+func TestHandleAgentWSRejectsPendingRevokedAndUnknownApproval(t *testing.T) {
+	srv, store, hub := newTestServer(t)
+	handler := srv.Handler()
+	ctx := t.Context()
+
+	unknownCert, _ := makeSelfSignedClientCertForTest(t, "UNKNOWN-PC")
+	pendingCert, pendingFP := makeSelfSignedClientCertForTest(t, "PENDING-PC")
+	revokedCert, revokedFP := makeSelfSignedClientCertForTest(t, "REVOKED-PC")
+	weirdCert, weirdFP := makeSelfSignedClientCertForTest(t, "WEIRD-PC")
+	approvedCert, approvedFP := makeSelfSignedClientCertForTest(t, "APPROVED-PC")
+
+	pendingM, err := store.UpsertEnrolledMachine(ctx, Machine{
+		ID: protocol.NewUUID(), HardwareUUID: "hw-pend", Hostname: "PENDING-PC", CertFingerprint: pendingFP, ApprovalStatus: "pending", AutoUpdate: true,
+	})
+	if err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+	revokedM, err := store.UpsertEnrolledMachine(ctx, Machine{
+		ID: protocol.NewUUID(), HardwareUUID: "hw-rev", Hostname: "REVOKED-PC", CertFingerprint: revokedFP, ApprovalStatus: "revoked",
+	})
+	if err != nil {
+		t.Fatalf("seed revoked: %v", err)
+	}
+	weirdM, err := store.UpsertEnrolledMachine(ctx, Machine{
+		ID: protocol.NewUUID(), HardwareUUID: "hw-weird", Hostname: "WEIRD-PC", CertFingerprint: weirdFP, ApprovalStatus: "approved",
+	})
+	if err != nil {
+		t.Fatalf("seed weird: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, "UPDATE machines SET approval_status = 'quarantined' WHERE id = ?", weirdM.ID); err != nil {
+		t.Fatalf("set quarantined status: %v", err)
+	}
+	approvedM, err := store.UpsertEnrolledMachine(ctx, Machine{
+		ID: protocol.NewUUID(), HardwareUUID: "hw-appr", Hostname: "APPROVED-PC", CertFingerprint: approvedFP, ApprovalStatus: "approved",
+	})
+	if err != nil {
+		t.Fatalf("seed approved: %v", err)
+	}
+
+	cases := []struct {
+		name        string
+		cert        *x509.Certificate
+		machineID   string
+		wantCode    int
+		wantErrCode string
+	}{
+		{name: "unknown fingerprint", cert: unknownCert, wantCode: http.StatusForbidden, wantErrCode: "ERR_UNKNOWN_AGENT"},
+		{name: "pending approval", cert: pendingCert, machineID: pendingM.ID, wantCode: http.StatusForbidden, wantErrCode: "ERR_DEVICE_PENDING_APPROVAL"},
+		{name: "revoked approval", cert: revokedCert, machineID: revokedM.ID, wantCode: http.StatusForbidden, wantErrCode: "ERR_DEVICE_REVOKED"},
+		{name: "unknown approval status", cert: weirdCert, machineID: weirdM.ID, wantCode: http.StatusForbidden, wantErrCode: "ERR_DEVICE_NOT_APPROVED"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/ws/agent", nil)
+			req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{tc.cert}}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode || !strings.Contains(rec.Body.String(), tc.wantErrCode) {
+				t.Fatalf("expected %d %s, got %d: %s", tc.wantCode, tc.wantErrCode, rec.Code, rec.Body.String())
+			}
+			if tc.machineID != "" && hub.IsConnected(tc.machineID) {
+				t.Fatalf("machine %s must not be admitted to hub", tc.machineID)
+			}
+		})
+	}
+
+	// Verify pending rejection was audited.
+	logs, err := store.ListAuditLogs(ctx, 20, false, "AUTH_FAIL")
+	if err != nil {
+		t.Fatalf("ListAuditLogs: %v", err)
+	}
+	sawPendingAudit := false
+	for _, l := range logs {
+		if l.MachineID == pendingM.ID && strings.Contains(l.MetadataJSON, "device_pending_approval") {
+			sawPendingAudit = true
+		}
+	}
+	if !sawPendingAudit {
+		t.Fatalf("expected AUTH_FAIL audit entry with device_pending_approval for %s", pendingM.ID)
+	}
+
+	// Approved device passes the mTLS + approval gate (fails only because httptest request is not a WS upgrade).
+	okReq := httptest.NewRequest(http.MethodGet, "/ws/agent", nil)
+	okReq.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{approvedCert}}
+	okRec := httptest.NewRecorder()
+	handler.ServeHTTP(okRec, okReq)
+	if okRec.Code == http.StatusForbidden || okRec.Code == http.StatusUnauthorized {
+		t.Fatalf("expected approved machine %s to pass approval gate, got %d: %s", approvedM.ID, okRec.Code, okRec.Body.String())
+	}
+
+	// CheckAutoUpdate must not send DEPLOY_UPDATE to a pending machine.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO releases (id, component, version, channel, sha256, signer_thumbprint, file_path, file_size_bytes, is_target, uploaded_by)
+		VALUES ('rel-pend-1', 'tier2-agent', '9.9.9', 'stable', 'deadbeef', 'thumb', '/tmp/none', 1, 1, 'adm1')`); err != nil {
+		t.Fatalf("insert target release: %v", err)
+	}
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = c2.Close() }()
+	hub.mu.Lock()
+	hub.agents[pendingM.ID] = &agentConn{machineID: pendingM.ID, ctrl: c1}
+	hub.mu.Unlock()
+	defer func() {
+		hub.mu.Lock()
+		delete(hub.agents, pendingM.ID)
+		hub.mu.Unlock()
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.releases.CheckAutoUpdate(ctx, pendingM.ID, protocol.HeartbeatEvent{AgentVersion: "1.0.0"})
+	}()
+	_ = c2.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	buf := make([]byte, 16)
+	if n, err := c2.Read(buf); err == nil && n > 0 {
+		t.Fatalf("CheckAutoUpdate must not dispatch DEPLOY_UPDATE to pending machine, read %d bytes", n)
+	}
+	<-done
 }

@@ -255,11 +255,27 @@ func (h *Hub) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed to verify agent identity")
 		return
 	}
-	if machine.ApprovalStatus == "revoked" {
+	switch machine.ApprovalStatus {
+	case "approved":
+		// Proceed to WebSocket upgrade and yamux tunnel registration.
+	case "pending":
+		_, _ = h.store.AppendAudit(r.Context(), machine.ID, "agent", "AUTH_FAIL", machine.ID, "", map[string]string{
+			"reason": "device_pending_approval",
+		})
+		writeJSONError(w, http.StatusForbidden, "ERR_DEVICE_PENDING_APPROVAL", "device enrollment is pending administrator approval")
+		return
+	case "revoked":
 		_, _ = h.store.AppendAudit(r.Context(), machine.ID, "agent", "AUTH_FAIL", machine.ID, "", map[string]string{
 			"reason": "device_revoked",
 		})
 		writeJSONError(w, http.StatusForbidden, "ERR_DEVICE_REVOKED", "device certificate has been revoked")
+		return
+	default:
+		_, _ = h.store.AppendAudit(r.Context(), machine.ID, "agent", "AUTH_FAIL", machine.ID, "", map[string]string{
+			"reason":          "device_not_approved",
+			"approval_status": machine.ApprovalStatus,
+		})
+		writeJSONError(w, http.StatusForbidden, "ERR_DEVICE_NOT_APPROVED", "device is not approved")
 		return
 	}
 

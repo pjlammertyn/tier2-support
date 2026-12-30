@@ -21,7 +21,7 @@ All Console HTTP handlers are wired in [handlers.go](file:///c:/git/tier2-suppor
 | `POST` | `/api/enrollment-tokens` | `admin` session cookie | Mints a 256-bit single-use enrollment token with optional `{ ttl_minutes? }` (`5..43200`, default `1440` / 24h), returns `{ enrollment_token, token_hash, expires_at }`, stores only its SHA-256 hash in `enrollment_tokens`, and logs `ENROLLMENT_TOKEN_CREATED`. |
 | `DELETE` | `/api/enrollment-tokens/{hash}` | `admin` session cookie | Revokes an unused enrollment token by 64-char lowercase hex SHA-256 hash and logs `ENROLLMENT_TOKEN_REVOKED`. |
 | `POST` | `/api/enroll` | `X-Enrollment-Key` header | Validates single-use/static enrollment token and CSR (`{ hardware_uuid, hostname, lan_ip?, os_version?, csr_pem }`), signs X.509 client cert, returns `{ machine_id, client_cert_pem, fingerprint }`. |
-| `GET` | `/ws/agent` | Agent mTLS cert | Verifies leaf cert SHA-256 fingerprint in `machines`, upgrades WebSocket to `yamux` session, reads Stream 1 control frames. |
+| `GET` | `/ws/agent` | Agent mTLS cert | Verifies leaf cert SHA-256 fingerprint in `machines` and fails closed unless `approval_status == "approved"` (`403 ERR_DEVICE_PENDING_APPROVAL` / `ERR_DEVICE_REVOKED` / `ERR_DEVICE_NOT_APPROVED`), upgrades WebSocket to `yamux` session, and reads Stream 1 control frames. |
 | `GET` | `/api/releases/{id}/binary` | Agent mTLS cert | Streams signed binary with `X-Checksum-Sha256` and `X-Signer-Thumbprint` headers. |
 
 ## Technician, Admin & Auditor REST/WS Endpoints

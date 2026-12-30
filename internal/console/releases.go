@@ -272,7 +272,7 @@ func (rm *ReleaseManager) CheckAutoUpdate(ctx context.Context, machineID string,
 		return
 	}
 	machine, err := rm.store.GetMachine(ctx, machineID)
-	if err != nil || !machine.AutoUpdate {
+	if err != nil || !machine.AutoUpdate || machine.ApprovalStatus != "approved" {
 		return
 	}
 	for _, pair := range []struct {

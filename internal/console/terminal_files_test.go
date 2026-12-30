@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -791,5 +792,135 @@ func TestUploadProgressEventsAndActiveSessionJustificationInheritance(t *testing
 	})
 	if appRec.Code != http.StatusCreated {
 		t.Fatalf("elevated app launch with active session expected 201, got %d: %s", appRec.Code, appRec.Body.String())
+	}
+}
+
+func TestTerminalWSAuthAndDisconnectReleasesPAMLease(t *testing.T) {
+	srv, store, hub := newTestServer(t)
+	handler := srv.Handler()
+	m := seedOnlineApprovedMachine(t, store, hub, "TERM-LEASE")
+
+	auditorCookie := issueCookieForTest(t, srv, "aud1", RoleAuditor)
+	tech1CookieA := issueCookieForTest(t, srv, "tech1", RoleTechnician)
+	tech1CookieB := issueCookieForTest(t, srv, "tech1", RoleTechnician)
+	tech2Cookie := issueCookieForTest(t, srv, "tech2", RoleTechnician)
+
+	// 1. Auditor cannot start a terminal session.
+	audRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/terminal/start", auditorCookie, map[string]string{
+		"privilege":  "user",
+		"shell":      "powershell",
+		"ticket_ref": "INC-700",
+	})
+	if audRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for auditor starting terminal, got %d: %s", audRec.Code, audRec.Body.String())
+	}
+
+	// 2. tech1 creates a terminal session; attach a tracked PAM lease.
+	startRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/terminal/start", tech1CookieA, map[string]string{
+		"privilege":  "user",
+		"shell":      "powershell",
+		"ticket_ref": "INC-701",
+	})
+	if startRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 starting terminal, got %d: %s", startRec.Code, startRec.Body.String())
+	}
+	var startOut struct {
+		TerminalID string `json:"terminal_id"`
+		WSPath     string `json:"ws_path"`
+	}
+	_ = json.Unmarshal(startRec.Body.Bytes(), &startOut)
+
+	ts, ok := srv.terminals.get(startOut.TerminalID)
+	if !ok {
+		t.Fatalf("terminal session %s missing from manager", startOut.TerminalID)
+	}
+	var leaseReleased atomic.Bool
+	cred := &protocol.PAMCredentials{Password: "pam-secret-disconnect"}
+	lease := &PAMLease{
+		Cred:      cred,
+		releaseFn: func() { leaseReleased.Store(true) },
+	}
+	ts.mu.Lock()
+	ts.pamLease = lease
+	ts.mu.Unlock()
+
+	// 3. Different technician cannot attach.
+	wrongUserReq := httptest.NewRequest(http.MethodGet, startOut.WSPath, nil)
+	wrongUserReq.AddCookie(tech2Cookie)
+	wrongUserRec := httptest.NewRecorder()
+	handler.ServeHTTP(wrongUserRec, wrongUserReq)
+	if wrongUserRec.Code != http.StatusForbidden || !strings.Contains(wrongUserRec.Body.String(), "ERR_FORBIDDEN") {
+		t.Fatalf("expected 403 ERR_FORBIDDEN for different technician, got %d: %s", wrongUserRec.Code, wrongUserRec.Body.String())
+	}
+
+	// 4. Same technician with a different login session cannot attach.
+	wrongSessReq := httptest.NewRequest(http.MethodGet, startOut.WSPath, nil)
+	wrongSessReq.AddCookie(tech1CookieB)
+	wrongSessRec := httptest.NewRecorder()
+	handler.ServeHTTP(wrongSessRec, wrongSessReq)
+	if wrongSessRec.Code != http.StatusForbidden || !strings.Contains(wrongSessRec.Body.String(), "ERR_FORBIDDEN") {
+		t.Fatalf("expected 403 ERR_FORBIDDEN for different operator login session, got %d: %s", wrongSessRec.Code, wrongSessRec.Body.String())
+	}
+
+	// 5. Agent disconnects before WS attach -> 502 ERR_TUNNEL_OPEN, PAM lease released & scrubbed, session removed.
+	hub.DisconnectAgent(m.ID)
+	wsReq := httptest.NewRequest(http.MethodGet, startOut.WSPath, nil)
+	wsReq.AddCookie(tech1CookieA)
+	wsRec := httptest.NewRecorder()
+	handler.ServeHTTP(wsRec, wsReq)
+	if wsRec.Code != http.StatusBadGateway || !strings.Contains(wsRec.Body.String(), "ERR_TUNNEL_OPEN") {
+		t.Fatalf("expected 502 ERR_TUNNEL_OPEN when agent disconnected before attach, got %d: %s", wsRec.Code, wsRec.Body.String())
+	}
+	if !leaseReleased.Load() || lease.Cred != nil || cred.Password != "" {
+		t.Fatalf("expected PAM lease released and password scrubbed on OpenSubStream failure; released=%v credNil=%v pwdLen=%d", leaseReleased.Load(), lease.Cred == nil, len(cred.Password))
+	}
+	if _, stillPresent := srv.terminals.get(startOut.TerminalID); stillPresent {
+		t.Fatalf("expected terminal session %s removed after OpenSubStream failure", startOut.TerminalID)
+	}
+
+	// 6. Expired terminal WS attach -> 410 ERR_EXPIRED, session removed, PAM lease released.
+	hub.mu.Lock()
+	hub.agents[m.ID] = &agentConn{machineID: m.ID, hostname: m.Hostname}
+	hub.mu.Unlock()
+	expStartRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/terminal/start", tech1CookieA, map[string]string{
+		"privilege":  "user",
+		"shell":      "powershell",
+		"ticket_ref": "INC-702",
+	})
+	if expStartRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 starting second terminal, got %d: %s", expStartRec.Code, expStartRec.Body.String())
+	}
+	var expOut struct {
+		TerminalID string `json:"terminal_id"`
+		WSPath     string `json:"ws_path"`
+	}
+	_ = json.Unmarshal(expStartRec.Body.Bytes(), &expOut)
+	expTS, ok := srv.terminals.get(expOut.TerminalID)
+	if !ok {
+		t.Fatalf("expired test terminal %s missing", expOut.TerminalID)
+	}
+	var expReleased atomic.Bool
+	expCred := &protocol.PAMCredentials{Password: "pam-secret-expired"}
+	expLease := &PAMLease{
+		Cred:      expCred,
+		releaseFn: func() { expReleased.Store(true) },
+	}
+	expTS.mu.Lock()
+	expTS.pamLease = expLease
+	expTS.ExpiresAt = time.Now().UTC().Add(-time.Second)
+	expTS.mu.Unlock()
+
+	expReq := httptest.NewRequest(http.MethodGet, expOut.WSPath, nil)
+	expReq.AddCookie(tech1CookieA)
+	expRec := httptest.NewRecorder()
+	handler.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusGone || !strings.Contains(expRec.Body.String(), "ERR_EXPIRED") {
+		t.Fatalf("expected 410 ERR_EXPIRED, got %d: %s", expRec.Code, expRec.Body.String())
+	}
+	if !expReleased.Load() || expLease.Cred != nil || expCred.Password != "" {
+		t.Fatalf("expected PAM lease released and scrubbed on expired attach; released=%v credNil=%v pwdLen=%d", expReleased.Load(), expLease.Cred == nil, len(expCred.Password))
+	}
+	if _, stillPresent := srv.terminals.get(expOut.TerminalID); stillPresent {
+		t.Fatalf("expected expired terminal session %s removed", expOut.TerminalID)
 	}
 }
