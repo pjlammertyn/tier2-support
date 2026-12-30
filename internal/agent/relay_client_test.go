@@ -142,9 +142,16 @@ func TestRelayClientDynamicTargetRetargeting(t *testing.T) {
 		t.Fatalf("UpdateUDPRelayTarget(loopback): %v", err)
 	}
 
-	// 3. Incoming FrameTypeMedia from console is verified (seq + HMAC) and routed to 127.0.0.1:58210.
+	// 3. Incoming FrameTypeMediaC2A from console is verified (seq + HMAC) and routed to 127.0.0.1:58210.
+	// Cross-direction reflected FrameTypeMedia must be rejected.
 	browserPayload := []byte("stun-binding-request")
-	consoleConn.rxCh <- protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, []byte(hmacKey), protocol.EncodeMediaPayload(1, browserPayload))
+	consoleConn.rxCh <- protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, []byte(hmacKey), protocol.EncodeMediaPayload(999, browserPayload))
+	select {
+	case reflected := <-localConn.txCh:
+		t.Fatalf("expected cross-direction reflected FrameTypeMedia dropped, got addr=%v data=%q", reflected.addr, reflected.data)
+	case <-time.After(50 * time.Millisecond):
+	}
+	consoleConn.rxCh <- protocol.EncodeUDPFrame(protocol.FrameTypeMediaC2A, uuidBytes, []byte(hmacKey), protocol.EncodeMediaPayload(1, browserPayload))
 
 	select {
 	case out := <-localConn.txCh:
@@ -156,7 +163,7 @@ func TestRelayClientDynamicTargetRetargeting(t *testing.T) {
 	}
 
 	// Replayed sequence number must be dropped.
-	consoleConn.rxCh <- protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, []byte(hmacKey), protocol.EncodeMediaPayload(1, browserPayload))
+	consoleConn.rxCh <- protocol.EncodeUDPFrame(protocol.FrameTypeMediaC2A, uuidBytes, []byte(hmacKey), protocol.EncodeMediaPayload(1, browserPayload))
 	select {
 	case dup := <-localConn.txCh:
 		t.Fatalf("expected replayed packet dropped, got addr=%v data=%q", dup.addr, dup.data)

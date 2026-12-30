@@ -119,17 +119,19 @@ func createKillOnCloseJob() (windows.Handle, error) {
 }
 
 type managedShellProcess struct {
-	ptyMu   sync.Mutex
-	hPC     windows.Handle
-	hJob    windows.Handle
-	hProc   windows.Handle
-	pid     int
-	conpty  bool
-	inPipe  *os.File
-	outPipe *os.File
-	errPipe *os.File
-	user    string
-	once    sync.Once
+	ptyMu    sync.Mutex
+	handleMu sync.Mutex
+	hPC      windows.Handle
+	hJob     windows.Handle
+	hProc    windows.Handle
+	pid      int
+	conpty   bool
+	inPipe   *os.File
+	outPipe  *os.File
+	errPipe  *os.File
+	user     string
+	once     sync.Once
+	relOnce  sync.Once
 }
 
 func (m *managedShellProcess) Resize(cols, rows int) {
@@ -153,8 +155,15 @@ func (m *managedShellProcess) ClosePTY() {
 
 func (m *managedShellProcess) Close() {
 	m.once.Do(func() {
-		if m.hJob != 0 {
-			_, _, _ = procTerminateJobObject.Call(uintptr(m.hJob), 1)
+		m.handleMu.Lock()
+		hJob := m.hJob
+		hProc := m.hProc
+		m.handleMu.Unlock()
+		if hJob != 0 {
+			_, _, _ = procTerminateJobObject.Call(uintptr(hJob), 1)
+		}
+		if hProc != 0 {
+			_ = windows.TerminateProcess(hProc, 1)
 		}
 		m.ClosePTY()
 		if m.inPipe != nil {
@@ -166,25 +175,37 @@ func (m *managedShellProcess) Close() {
 		if m.errPipe != nil {
 			_ = m.errPipe.Close()
 		}
-		if m.hProc != 0 {
-			_, _ = windows.WaitForSingleObject(m.hProc, 1000)
-			_ = windows.CloseHandle(m.hProc)
-			m.hProc = 0
+	})
+}
+
+func (m *managedShellProcess) Release() {
+	m.Close()
+	m.relOnce.Do(func() {
+		m.handleMu.Lock()
+		hProc := m.hProc
+		hJob := m.hJob
+		m.hProc = 0
+		m.hJob = 0
+		m.handleMu.Unlock()
+		if hProc != 0 {
+			_ = windows.CloseHandle(hProc)
 		}
-		if m.hJob != 0 {
-			_ = windows.CloseHandle(m.hJob)
-			m.hJob = 0
+		if hJob != 0 {
+			_ = windows.CloseHandle(hJob)
 		}
 	})
 }
 
 func (m *managedShellProcess) WaitExitCode() int {
-	if m.hProc == 0 {
+	m.handleMu.Lock()
+	hProc := m.hProc
+	m.handleMu.Unlock()
+	if hProc == 0 {
 		return 0
 	}
-	_, _ = windows.WaitForSingleObject(m.hProc, windows.INFINITE)
+	_, _ = windows.WaitForSingleObject(hProc, windows.INFINITE)
 	var code uint32
-	r1, _, _ := procGetExitCodeProcess.Call(uintptr(m.hProc), uintptr(unsafe.Pointer(&code)))
+	r1, _, _ := procGetExitCodeProcess.Call(uintptr(hProc), uintptr(unsafe.Pointer(&code)))
 	if r1 != 0 {
 		return int(code)
 	}
@@ -244,18 +265,26 @@ func spawnManagedShell(req protocol.TerminalOpenRequest) (*managedShellProcess, 
 	var userSessionID uint32
 	var username string
 	asElevated := strings.EqualFold(req.Privilege, protocol.TerminalPrivilegeElevated)
-	if asElevated {
+	if !asElevated && !strings.EqualFold(req.Privilege, protocol.TerminalPrivilegeUser) {
 		if req.Credentials != nil {
-			tok, displayUser, err := logonElevatedPrimaryToken(req.Credentials)
-			if err != nil {
-				return nil, err
-			}
-			primaryToken = tok
-			username = displayUser + " (elevated)"
-			defer func() { _ = primaryToken.Close() }()
-		} else {
-			username = `NT AUTHORITY\SYSTEM (elevated)`
+			req.Credentials.Password = ""
 		}
+		return nil, fmt.Errorf("invalid terminal privilege %q", req.Privilege)
+	}
+	if asElevated {
+		if req.Credentials == nil {
+			return nil, &PAMLogonError{
+				Code:    protocol.ErrCodePAMCredentialsRequired,
+				Message: "elevated terminal requires explicit PAM credentials",
+			}
+		}
+		tok, displayUser, err := logonElevatedPrimaryToken(req.Credentials)
+		if err != nil {
+			return nil, err
+		}
+		primaryToken = tok
+		username = displayUser + " (elevated)"
+		defer func() { _ = primaryToken.Close() }()
 	} else {
 		if req.Credentials != nil {
 			req.Credentials.Password = ""
@@ -291,7 +320,7 @@ func spawnManagedShell(req protocol.TerminalOpenRequest) (*managedShellProcess, 
 	if allowConPTY {
 		exe, args := resolveShellBinary(req.Shell, true)
 		cmdLine := buildWindowsCommandLine(exe, args)
-		p, ptyErr := spawnWithConPTY(cmdLine, primaryToken, asElevated, hJob, username, req.Cols, req.Rows)
+		p, ptyErr := spawnWithConPTY(exe, cmdLine, primaryToken, asElevated, hJob, username, req.Cols, req.Rows)
 		if ptyErr == nil {
 			return p, nil
 		}
@@ -300,7 +329,7 @@ func spawnManagedShell(req protocol.TerminalOpenRequest) (*managedShellProcess, 
 
 	pipeExe, pipeArgs := resolveShellBinary(req.Shell, false)
 	pipeCmdLine := buildWindowsCommandLine(pipeExe, pipeArgs)
-	p, pipeErr := spawnWithPipes(pipeCmdLine, primaryToken, asElevated, hJob, username)
+	p, pipeErr := spawnWithPipes(pipeExe, pipeCmdLine, primaryToken, asElevated, hJob, username)
 	if pipeErr != nil {
 		_ = windows.CloseHandle(hJob)
 		return nil, pipeErr
@@ -308,7 +337,10 @@ func spawnManagedShell(req protocol.TerminalOpenRequest) (*managedShellProcess, 
 	return p, nil
 }
 
-func spawnWithConPTY(cmdLine string, token windows.Token, asElevated bool, hJob windows.Handle, username string, cols, rows int) (*managedShellProcess, error) {
+func spawnWithConPTY(exePath, cmdLine string, token windows.Token, asElevated bool, hJob windows.Handle, username string, cols, rows int) (*managedShellProcess, error) {
+	if token == 0 {
+		return nil, errors.New("refusing to spawn terminal without explicit token")
+	}
 	var inRead, inWrite windows.Handle
 	var outRead, outWrite windows.Handle
 	if err := windows.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {
@@ -358,11 +390,12 @@ func spawnWithConPTY(cmdLine string, token windows.Token, asElevated bool, hJob 
 		runtime.KeepAlive(attrBuf)
 	}()
 
+	// PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE expects the HPCON value itself, not &hPC.
 	ok, _, updErr := procUpdateProcThreadAttr.Call(
 		attrPtr,
 		0,
 		procThreadAttributePseudoConsole,
-		uintptr(unsafe.Pointer(&hPC)),
+		uintptr(hPC),
 		unsafe.Sizeof(hPC),
 		0,
 		0,
@@ -374,6 +407,13 @@ func spawnWithConPTY(cmdLine string, token windows.Token, asElevated bool, hJob 
 		return nil, fmt.Errorf("UpdateProcThreadAttribute: %w", updErr)
 	}
 
+	exePtr, err := windows.UTF16PtrFromString(filepath.Clean(exePath))
+	if err != nil {
+		_, _, _ = procClosePseudoConsole.Call(uintptr(hPC))
+		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(outRead)
+		return nil, err
+	}
 	cmdPtr, err := windows.UTF16PtrFromString(cmdLine)
 	if err != nil {
 		_, _, _ = procClosePseudoConsole.Call(uintptr(hPC))
@@ -382,45 +422,40 @@ func spawnWithConPTY(cmdLine string, token windows.Token, asElevated bool, hJob 
 		return nil, err
 	}
 
+	var envBlock unsafe.Pointer
+	rEnv, _, envErr := procCreateEnvBlock.Call(uintptr(unsafe.Pointer(&envBlock)), uintptr(token), 0)
+	if rEnv == 0 || envBlock == nil {
+		_, _, _ = procClosePseudoConsole.Call(uintptr(hPC))
+		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(outRead)
+		return nil, fmt.Errorf("CreateEnvironmentBlock: %w", envErr)
+	}
+	defer func() { _, _, _ = procDestroyEnvBlock.Call(uintptr(envBlock)) }()
+
 	var siEx startupInfoExW
 	siEx.StartupInfo.Cb = uint32(unsafe.Sizeof(siEx))
 	siEx.AttributeList = attrPtr
+	if !asElevated {
+		if desktopPtr, dErr := windows.UTF16PtrFromString(`WinSta0\Default`); dErr == nil {
+			siEx.StartupInfo.Desktop = desktopPtr
+		}
+	}
 
 	var pi windows.ProcessInformation
-	var envBlock unsafe.Pointer
-	flags := uint32(extendedStartupInfoPresent | windows.CREATE_NO_WINDOW)
-	if token != 0 {
-		if rEnv, _, _ := procCreateEnvBlock.Call(uintptr(unsafe.Pointer(&envBlock)), uintptr(token), 0); rEnv != 0 {
-			flags |= windows.CREATE_UNICODE_ENVIRONMENT
-			defer func() { _, _, _ = procDestroyEnvBlock.Call(uintptr(envBlock)) }()
-		}
-		err = windows.CreateProcessAsUser(
-			token,
-			nil,
-			cmdPtr,
-			nil,
-			nil,
-			false,
-			flags,
-			(*uint16)(envBlock),
-			nil,
-			&siEx.StartupInfo,
-			&pi,
-		)
-	} else {
-		err = windows.CreateProcess(
-			nil,
-			cmdPtr,
-			nil,
-			nil,
-			false,
-			flags,
-			nil,
-			nil,
-			&siEx.StartupInfo,
-			&pi,
-		)
-	}
+	flags := uint32(extendedStartupInfoPresent | windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED)
+	err = windows.CreateProcessAsUser(
+		token,
+		exePtr,
+		cmdPtr,
+		nil,
+		nil,
+		false,
+		flags,
+		(*uint16)(envBlock),
+		nil,
+		&siEx.StartupInfo,
+		&pi,
+	)
 	runtime.KeepAlive(attrBuf)
 	if err != nil {
 		_, _, _ = procClosePseudoConsole.Call(uintptr(hPC))
@@ -429,8 +464,25 @@ func spawnWithConPTY(cmdLine string, token windows.Token, asElevated bool, hJob 
 		return nil, err
 	}
 
+	if okAssign, _, assignErr := procAssignProcessToJobObject.Call(uintptr(hJob), uintptr(pi.Process)); okAssign == 0 {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		_, _, _ = procClosePseudoConsole.Call(uintptr(hPC))
+		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(outRead)
+		return nil, fmt.Errorf("AssignProcessToJobObject: %w", assignErr)
+	}
+	if _, resumeErr := windows.ResumeThread(pi.Thread); resumeErr != nil {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		_, _, _ = procClosePseudoConsole.Call(uintptr(hPC))
+		_ = windows.CloseHandle(inWrite)
+		_ = windows.CloseHandle(outRead)
+		return nil, fmt.Errorf("ResumeThread: %w", resumeErr)
+	}
 	_ = windows.CloseHandle(pi.Thread)
-	_, _, _ = procAssignProcessToJobObject.Call(uintptr(hJob), uintptr(pi.Process))
 
 	return &managedShellProcess{
 		hPC:     hPC,
@@ -444,79 +496,138 @@ func spawnWithConPTY(cmdLine string, token windows.Token, asElevated bool, hJob 
 	}, nil
 }
 
-func spawnWithPipes(cmdLine string, token windows.Token, asElevated bool, hJob windows.Handle, username string) (*managedShellProcess, error) {
+func spawnWithPipes(exePath, cmdLine string, token windows.Token, asElevated bool, hJob windows.Handle, username string) (*managedShellProcess, error) {
+	if token == 0 {
+		return nil, errors.New("refusing to spawn terminal without explicit token")
+	}
+	var envBlock unsafe.Pointer
+	rEnv, _, envErr := procCreateEnvBlock.Call(uintptr(unsafe.Pointer(&envBlock)), uintptr(token), 0)
+	if rEnv == 0 || envBlock == nil {
+		return nil, fmt.Errorf("CreateEnvironmentBlock: %w", envErr)
+	}
+	defer func() { _, _, _ = procDestroyEnvBlock.Call(uintptr(envBlock)) }()
+
+	exePtr, err := windows.UTF16PtrFromString(filepath.Clean(exePath))
+	if err != nil {
+		return nil, err
+	}
+	cmdPtr, err := windows.UTF16PtrFromString(cmdLine)
+	if err != nil {
+		return nil, err
+	}
+
 	sa := windows.SecurityAttributes{
 		Length:        uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		InheritHandle: 1,
 	}
 	var inRead, inWrite, outRead, outWrite, errRead, errWrite windows.Handle
+	closeChild := func() {
+		if inRead != 0 {
+			_ = windows.CloseHandle(inRead)
+			inRead = 0
+		}
+		if outWrite != 0 {
+			_ = windows.CloseHandle(outWrite)
+			outWrite = 0
+		}
+		if errWrite != 0 {
+			_ = windows.CloseHandle(errWrite)
+			errWrite = 0
+		}
+	}
+	closeParent := func() {
+		if inWrite != 0 {
+			_ = windows.CloseHandle(inWrite)
+			inWrite = 0
+		}
+		if outRead != 0 {
+			_ = windows.CloseHandle(outRead)
+			outRead = 0
+		}
+		if errRead != 0 {
+			_ = windows.CloseHandle(errRead)
+			errRead = 0
+		}
+	}
+
+	spawnPipeMu.Lock()
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			spawnPipeMu.Unlock()
+		}
+	}
+	defer unlock()
+
 	if err := windows.CreatePipe(&inRead, &inWrite, &sa, 0); err != nil {
 		return nil, err
 	}
 	if err := windows.CreatePipe(&outRead, &outWrite, &sa, 0); err != nil {
-		_ = windows.CloseHandle(inRead)
-		_ = windows.CloseHandle(inWrite)
+		closeChild()
+		closeParent()
 		return nil, err
 	}
 	if err := windows.CreatePipe(&errRead, &errWrite, &sa, 0); err != nil {
-		_ = windows.CloseHandle(inRead)
-		_ = windows.CloseHandle(inWrite)
-		_ = windows.CloseHandle(outRead)
-		_ = windows.CloseHandle(outWrite)
+		closeChild()
+		closeParent()
 		return nil, err
 	}
 	_ = windows.SetHandleInformation(inWrite, windows.HANDLE_FLAG_INHERIT, 0)
 	_ = windows.SetHandleInformation(outRead, windows.HANDLE_FLAG_INHERIT, 0)
 	_ = windows.SetHandleInformation(errRead, windows.HANDLE_FLAG_INHERIT, 0)
 
-	cmdPtr, err := windows.UTF16PtrFromString(cmdLine)
-	if err != nil {
-		_ = windows.CloseHandle(inRead)
-		_ = windows.CloseHandle(inWrite)
-		_ = windows.CloseHandle(outRead)
-		_ = windows.CloseHandle(outWrite)
-		_ = windows.CloseHandle(errRead)
-		_ = windows.CloseHandle(errWrite)
-		return nil, err
+	attrBuf, attrPtr, handleList, cleanupAttr, attrErr := createHandleListAttr(inRead, outWrite, errWrite)
+	if attrErr != nil {
+		closeChild()
+		closeParent()
+		return nil, attrErr
 	}
+	defer cleanupAttr()
 
-	si := windows.StartupInfo{
-		Cb:        uint32(unsafe.Sizeof(windows.StartupInfo{})),
-		Flags:     windows.STARTF_USESTDHANDLES,
-		StdInput:  inRead,
-		StdOutput: outWrite,
-		StdErr:    errWrite,
+	siEx := startupInfoExW{
+		StartupInfo: windows.StartupInfo{
+			Cb:        uint32(unsafe.Sizeof(startupInfoExW{})),
+			Flags:     windows.STARTF_USESTDHANDLES,
+			StdInput:  inRead,
+			StdOutput: outWrite,
+			StdErr:    errWrite,
+		},
+		AttributeList: attrPtr,
+	}
+	// Only assign WinSta0\Default for interactive user-session shells; Session 0 PAM tokens must keep si.Desktop == nil.
+	if !asElevated {
+		if desktopPtr, dErr := windows.UTF16PtrFromString(`WinSta0\Default`); dErr == nil {
+			siEx.StartupInfo.Desktop = desktopPtr
+		}
 	}
 	var pi windows.ProcessInformation
-	var envBlock unsafe.Pointer
-	flags := uint32(windows.CREATE_NO_WINDOW)
-	if token != 0 {
-		// Only assign WinSta0\Default for interactive user-session shells; Session 0 PAM tokens must keep si.Desktop == nil.
-		if !asElevated {
-			if desktopPtr, dErr := windows.UTF16PtrFromString(`WinSta0\Default`); dErr == nil {
-				si.Desktop = desktopPtr
-			}
-		}
-		if rEnv, _, _ := procCreateEnvBlock.Call(uintptr(unsafe.Pointer(&envBlock)), uintptr(token), 0); rEnv != 0 {
-			flags |= windows.CREATE_UNICODE_ENVIRONMENT
-			defer func() { _, _, _ = procDestroyEnvBlock.Call(uintptr(envBlock)) }()
-		}
-		err = windows.CreateProcessAsUser(token, nil, cmdPtr, nil, nil, true, flags, (*uint16)(envBlock), nil, &si, &pi)
-	} else {
-		err = windows.CreateProcess(nil, cmdPtr, nil, nil, true, flags, nil, nil, &si, &pi)
-	}
-	_ = windows.CloseHandle(inRead)
-	_ = windows.CloseHandle(outWrite)
-	_ = windows.CloseHandle(errWrite)
+	flags := uint32(windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED | extendedStartupInfoPresent)
+	err = windows.CreateProcessAsUser(token, exePtr, cmdPtr, nil, nil, true, flags, (*uint16)(envBlock), nil, &siEx.StartupInfo, &pi)
+	runtime.KeepAlive(handleList)
+	runtime.KeepAlive(attrBuf)
+	closeChild()
+	unlock()
 	if err != nil {
-		_ = windows.CloseHandle(inWrite)
-		_ = windows.CloseHandle(outRead)
-		_ = windows.CloseHandle(errRead)
+		closeParent()
 		return nil, err
 	}
 
+	if okAssign, _, assignErr := procAssignProcessToJobObject.Call(uintptr(hJob), uintptr(pi.Process)); okAssign == 0 {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		closeParent()
+		return nil, fmt.Errorf("AssignProcessToJobObject: %w", assignErr)
+	}
+	if _, resumeErr := windows.ResumeThread(pi.Thread); resumeErr != nil {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		closeParent()
+		return nil, fmt.Errorf("ResumeThread: %w", resumeErr)
+	}
 	_ = windows.CloseHandle(pi.Thread)
-	_, _, _ = procAssignProcessToJobObject.Call(uintptr(hJob), uintptr(pi.Process))
 
 	return &managedShellProcess{
 		hJob:    hJob,
@@ -547,6 +658,7 @@ func (a *Agent) handleTerminalStream(parent context.Context, stream net.Conn) {
 	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
 	openEnv, err := protocol.ReadFrame(stream)
 	_ = stream.SetReadDeadline(time.Time{})
+	defer clear(openEnv.Payload)
 	if err != nil || openEnv.Type != protocol.MsgTermOpen {
 		_ = writeTermFrame(stream, &writeMu, protocol.MsgTermError, protocol.TerminalErrorFrame{
 			Code:    "ERR_BAD_OPEN",
@@ -555,14 +667,29 @@ func (a *Agent) handleTerminalStream(parent context.Context, stream net.Conn) {
 		return
 	}
 
+	if !a.hasActiveSession() || a.isUnattendedPromptOpen() {
+		_ = writeTermFrame(stream, &writeMu, protocol.MsgTermError, protocol.TerminalErrorFrame{
+			Code:    "ERR_CONSENT_REQUIRED",
+			Message: "terminal requires an active consented support session",
+		})
+		return
+	}
+
 	var req protocol.TerminalOpenRequest
-	if err := openEnv.DecodePayload(&req); err != nil {
+	err = openEnv.DecodePayload(&req)
+	clear(openEnv.Payload)
+	if err != nil {
 		_ = writeTermFrame(stream, &writeMu, protocol.MsgTermError, protocol.TerminalErrorFrame{
 			Code:    "ERR_BAD_OPEN",
 			Message: "invalid TERM_OPEN payload",
 		})
 		return
 	}
+	defer func() {
+		if req.Credentials != nil {
+			req.Credentials.Password = ""
+		}
+	}()
 	if !req.ExpiresAt.IsZero() && time.Now().UTC().After(req.ExpiresAt) {
 		_ = writeTermFrame(stream, &writeMu, protocol.MsgTermError, protocol.TerminalErrorFrame{
 			Code:    "ERR_EXPIRED",
@@ -570,6 +697,21 @@ func (a *Agent) handleTerminalStream(parent context.Context, stream net.Conn) {
 		})
 		return
 	}
+
+	termCtx, cancel := context.WithCancel(parent)
+	defer cancel()
+	if !req.ExpiresAt.IsZero() {
+		var ttlCancel context.CancelFunc
+		termCtx, ttlCancel = context.WithDeadline(termCtx, req.ExpiresAt)
+		defer ttlCancel()
+	}
+
+	termID := req.TerminalID
+	if termID == "" {
+		termID = protocol.NewUUID()
+	}
+	a.registerTerminalCancel(termID, cancel)
+	defer a.unregisterTerminalCancel(termID)
 
 	shellProc, err := spawnManagedShell(req)
 	if err != nil {
@@ -587,30 +729,21 @@ func (a *Agent) handleTerminalStream(parent context.Context, stream net.Conn) {
 		})
 		return
 	}
-	defer shellProc.Close()
+	defer func() {
+		shellProc.Release()
+		a.recordSessionActivityEnd()
+	}()
+	if termCtx.Err() != nil {
+		return
+	}
 	slog.Info("agent managed shell started",
-		"terminal_id", req.TerminalID,
+		"terminal_id", termID,
 		"privilege", req.Privilege,
 		"shell", req.Shell,
 		"user", shellProc.user,
 		"pid", shellProc.pid,
 		"conpty", shellProc.conpty,
 	)
-
-	termCtx, cancel := context.WithCancel(parent)
-	if !req.ExpiresAt.IsZero() {
-		var ttlCancel context.CancelFunc
-		termCtx, ttlCancel = context.WithDeadline(parent, req.ExpiresAt)
-		defer ttlCancel()
-	}
-	defer cancel()
-
-	termID := req.TerminalID
-	if termID == "" {
-		termID = protocol.NewUUID()
-	}
-	a.registerTerminalCancel(termID, cancel)
-	defer a.unregisterTerminalCancel(termID)
 
 	if err := writeTermFrame(stream, &writeMu, protocol.MsgTermReady, protocol.TerminalReadyEvent{
 		TerminalID: termID,
@@ -674,6 +807,7 @@ func (a *Agent) handleTerminalStream(parent context.Context, stream net.Conn) {
 				if err := env.DecodePayload(&df); err == nil {
 					if raw, decErr := base64.StdEncoding.DecodeString(df.Data); decErr == nil && len(raw) > 0 {
 						_, _ = shellProc.inPipe.Write(raw)
+						clear(raw)
 					}
 				}
 			case protocol.MsgTermResize:
@@ -682,9 +816,11 @@ func (a *Agent) handleTerminalStream(parent context.Context, stream net.Conn) {
 					shellProc.Resize(rf.Cols, rf.Rows)
 				}
 			case protocol.MsgTermClose:
+				clear(env.Payload)
 				cancel()
 				return
 			}
+			clear(env.Payload)
 		}
 	}()
 

@@ -20,7 +20,38 @@ import (
 	"tier2-support/internal/protocol"
 )
 
-const defaultAgentMaxTransferBytes = 100 << 20 // 100 MiB ceiling if caller omits MaxBytes
+const (
+	defaultAgentMaxTransferBytes = 100 << 20 // 100 MiB ceiling if caller omits MaxBytes
+	hardMaxAgentTransferBytes    = 256 << 20 // Absolute cap regardless of caller MaxBytes
+)
+
+var windowsReservedDeviceNames = map[string]struct{}{
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"COM1": {}, "COM2": {}, "COM3": {}, "COM4": {}, "COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
+	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
+}
+
+func isReservedWindowsName(segment string) bool {
+	trimmed := strings.TrimRight(segment, ". ")
+	if trimmed == "" {
+		return false
+	}
+	if dot := strings.IndexByte(trimmed, '.'); dot >= 0 {
+		trimmed = trimmed[:dot]
+	}
+	_, reserved := windowsReservedDeviceNames[strings.ToUpper(trimmed)]
+	return reserved
+}
+
+func effectiveMaxTransferBytes(requested int64) int64 {
+	if requested <= 0 {
+		return defaultAgentMaxTransferBytes
+	}
+	if requested > hardMaxAgentTransferBytes {
+		return hardMaxAgentTransferBytes
+	}
+	return requested
+}
 
 func writeFileResp(w io.Writer, resp protocol.FileTransferResponse) error {
 	payload, err := json.Marshal(resp)
@@ -44,22 +75,30 @@ func writeFileErr(w io.Writer, code, msg string) {
 	})
 }
 
-func (a *Agent) handleFileTransferStream(_ context.Context, stream net.Conn) {
+func (a *Agent) handleFileTransferStream(ctx context.Context, stream net.Conn) {
 	defer func() { _ = stream.Close() }()
 
 	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
 	env, err := protocol.ReadFrame(stream)
 	_ = stream.SetReadDeadline(time.Time{})
+	defer clear(env.Payload)
 	if err != nil {
 		writeFileErr(stream, "ERR_BAD_REQUEST", "failed reading file request header")
 		return
 	}
 
 	var req protocol.FileTransferRequest
-	if err := env.DecodePayload(&req); err != nil {
+	err = env.DecodePayload(&req)
+	clear(env.Payload)
+	if err != nil {
 		writeFileErr(stream, "ERR_BAD_REQUEST", "invalid file request payload")
 		return
 	}
+	defer func() {
+		if req.Credentials != nil {
+			req.Credentials.Password = ""
+		}
+	}()
 
 	slog.Debug("agent file transfer request", "op", req.Op, "path", req.Path, "dest_dir", req.DestDir, "filename", req.Filename, "size", req.Size, "pam", req.Credentials != nil, "user_context_only", req.UserContextOnly)
 	if req.Path != "" {
@@ -74,22 +113,53 @@ func (a *Agent) handleFileTransferStream(_ context.Context, stream net.Conn) {
 			return
 		}
 	}
-	if req.Credentials != nil && !req.UserContextOnly {
-		execFileTransferWithPAM(stream, req)
-		return
-	}
-	if runtime.GOOS == "windows" {
-		a.mu.Lock()
-		hasActive := a.activeSession != nil
-		a.mu.Unlock()
-		if !hasActive {
-			writeFileErr(stream, protocol.ErrCodeActiveSupportSessionRequired, "an active support session is required for user-context file operations")
+	if req.Filename != "" {
+		if err := validateAgentFilename(req.Filename); err != nil {
+			writeFileErr(stream, "ERR_INVALID_FILENAME", err.Error())
 			return
 		}
-		execFileTransferAsConsoleUser(stream, req)
+	}
+	if runtime.GOOS == "windows" {
+		if !a.hasActiveSession() || a.isUnattendedPromptOpen() {
+			writeFileErr(stream, protocol.ErrCodeActiveSupportSessionRequired, "an active consented support session is required for file operations")
+			return
+		}
+		if req.Credentials != nil && !req.UserContextOnly {
+			execFileTransferWithPAM(ctx, a, stream, req)
+			return
+		}
+		execFileTransferAsConsoleUser(ctx, a, stream, req)
+		return
+	}
+	if req.Credentials != nil && !req.UserContextOnly {
+		execFileTransferWithPAM(ctx, a, stream, req)
 		return
 	}
 	handleFileRequest(stream, stream, req)
+}
+
+func validateAgentFilename(raw string) error {
+	if raw == "" {
+		return errors.New("filename is required")
+	}
+	if raw != strings.TrimSpace(raw) {
+		return errors.New("filename must not have leading or trailing whitespace")
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return errors.New("filename contains invalid control characters")
+		}
+	}
+	if raw == "." || raw == ".." || strings.ContainsAny(raw, `/\:`) {
+		return errors.New("filename must not contain path separators, colons, or traversal segments")
+	}
+	if strings.HasSuffix(raw, ".") || strings.HasSuffix(raw, " ") {
+		return errors.New("filename must not end with a dot or space")
+	}
+	if isReservedWindowsName(raw) {
+		return errors.New("filename uses a reserved Windows device name")
+	}
+	return nil
 }
 
 func validateAgentLocalPath(raw string) error {
@@ -106,11 +176,8 @@ func validateAgentLocalPath(raw string) error {
 		return errors.New("UNC and device paths are not allowed")
 	}
 	if runtime.GOOS == "windows" {
-		if len(p) < 2 || !((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) || p[1] != ':' {
+		if len(p) < 3 || !((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) || p[1] != ':' || (p[2] != '\\' && p[2] != '/') {
 			return errors.New("path must be an absolute local drive path")
-		}
-		if len(p) > 2 && p[2] != '\\' && p[2] != '/' {
-			return errors.New("drive-relative paths are not allowed")
 		}
 		if strings.Contains(p[2:], ":") {
 			return errors.New("alternate data streams are not allowed")
@@ -120,6 +187,12 @@ func validateAgentLocalPath(raw string) error {
 		if seg == ".." {
 			return errors.New("parent directory traversal ('..') is not allowed")
 		}
+		if runtime.GOOS == "windows" && isReservedWindowsName(seg) {
+			return errors.New("path contains a reserved Windows device name")
+		}
+		if runtime.GOOS == "windows" && len(seg) > 0 && !strings.HasSuffix(seg, ":") && (strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ")) && seg != "." {
+			return errors.New("path segment must not end with a dot or space")
+		}
 	}
 	return nil
 }
@@ -127,12 +200,15 @@ func validateAgentLocalPath(raw string) error {
 // RunFileWorker executes a single file transfer RPC on stdin/stdout inside a PAM-impersonated child process.
 func RunFileWorker(r io.Reader, w io.Writer) int {
 	env, err := protocol.ReadFrame(r)
+	defer clear(env.Payload)
 	if err != nil {
 		writeFileErr(w, "ERR_BAD_REQUEST", "failed reading file worker request header")
 		return 1
 	}
 	var req protocol.FileTransferRequest
-	if err := env.DecodePayload(&req); err != nil {
+	err = env.DecodePayload(&req)
+	clear(env.Payload)
+	if err != nil {
 		writeFileErr(w, "ERR_BAD_REQUEST", "invalid file worker request payload")
 		return 1
 	}
@@ -170,6 +246,10 @@ func handleAgentFileList(w io.Writer, req protocol.FileTransferRequest) {
 	}
 
 	cleaned := filepath.Clean(reqPath)
+	if err := validateNoReparsePoints(cleaned); err != nil {
+		writeFileErr(w, "ERR_INVALID_PATH", err.Error())
+		return
+	}
 	dirEntries, err := os.ReadDir(cleaned)
 	if err != nil {
 		writeFileErr(w, "ERR_READ_DIR", err.Error())
@@ -216,6 +296,10 @@ func handleAgentFileMkdir(w io.Writer, req protocol.FileTransferRequest) {
 		return
 	}
 	cleaned := filepath.Clean(p)
+	if err := validateNoReparsePoints(cleaned); err != nil {
+		writeFileErr(w, "ERR_INVALID_PATH", err.Error())
+		return
+	}
 	if err := os.MkdirAll(cleaned, 0o755); err != nil {
 		writeFileErr(w, "ERR_MKDIR", err.Error())
 		return
@@ -233,7 +317,20 @@ func handleAgentFileDownload(w io.Writer, req protocol.FileTransferRequest) {
 		return
 	}
 	cleaned := filepath.Clean(p)
-	info, err := os.Stat(cleaned)
+	if err := validateNoReparsePoints(cleaned); err != nil {
+		writeFileErr(w, "ERR_INVALID_PATH", err.Error())
+		return
+	}
+	maxBytes := effectiveMaxTransferBytes(req.MaxBytes)
+
+	f, err := openReadOnlyNoShareWrite(cleaned)
+	if err != nil {
+		writeFileErr(w, "ERR_OPEN_FILE", err.Error())
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
 	if err != nil {
 		writeFileErr(w, "ERR_NOT_FOUND", err.Error())
 		return
@@ -242,22 +339,10 @@ func handleAgentFileDownload(w io.Writer, req protocol.FileTransferRequest) {
 		writeFileErr(w, "ERR_NOT_A_FILE", "target path is not a regular file")
 		return
 	}
-
-	maxBytes := req.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = defaultAgentMaxTransferBytes
-	}
 	if info.Size() > maxBytes {
 		writeFileErr(w, "ERR_FILE_TOO_LARGE", fmt.Sprintf("file exceeds maximum policy limit (%d bytes > %d bytes)", info.Size(), maxBytes))
 		return
 	}
-
-	f, err := os.Open(cleaned)
-	if err != nil {
-		writeFileErr(w, "ERR_OPEN_FILE", err.Error())
-		return
-	}
-	defer func() { _ = f.Close() }()
 
 	hasher := sha256.New()
 	n, err := io.Copy(hasher, io.LimitReader(f, info.Size()))
@@ -285,32 +370,37 @@ func handleAgentFileDownload(w io.Writer, req protocol.FileTransferRequest) {
 
 func handleAgentFileUpload(r io.Reader, w io.Writer, req protocol.FileTransferRequest) {
 	destDir := strings.TrimSpace(req.DestDir)
-	filename := strings.TrimSpace(req.Filename)
-	if destDir == "" || filename == "" {
+	filename := req.Filename
+	if destDir == "" || strings.TrimSpace(filename) == "" {
 		writeFileErr(w, "ERR_INVALID_PATH", "dest_dir and filename are required")
 		return
 	}
-	if filename == "." || filename == ".." || strings.ContainsAny(filename, `/\`) {
-		writeFileErr(w, "ERR_INVALID_FILENAME", "filename must not contain path separators or traversal segments")
+	if err := validateAgentFilename(filename); err != nil {
+		writeFileErr(w, "ERR_INVALID_FILENAME", err.Error())
 		return
 	}
-	maxBytes := req.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = defaultAgentMaxTransferBytes
-	}
+	maxBytes := effectiveMaxTransferBytes(req.MaxBytes)
 	if req.Size < 0 || req.Size > maxBytes {
 		writeFileErr(w, "ERR_FILE_TOO_LARGE", fmt.Sprintf("upload exceeds maximum policy limit (%d bytes)", maxBytes))
 		return
 	}
 
 	cleanDir := filepath.Clean(destDir)
+	if err := validateNoReparsePoints(cleanDir); err != nil {
+		writeFileErr(w, "ERR_INVALID_PATH", err.Error())
+		return
+	}
 	if info, err := os.Stat(cleanDir); err != nil || !info.IsDir() {
 		writeFileErr(w, "ERR_INVALID_DIR", "destination directory does not exist")
 		return
 	}
 	destPath := filepath.Join(cleanDir, filename)
+	if err := validateNoReparsePoints(destPath); err != nil {
+		writeFileErr(w, "ERR_INVALID_PATH", err.Error())
+		return
+	}
 	if !req.Overwrite {
-		if _, err := os.Stat(destPath); err == nil {
+		if _, err := os.Lstat(destPath); err == nil {
 			writeFileErr(w, "ERR_ALREADY_EXISTS", fmt.Sprintf("file %s already exists and overwrite=false", destPath))
 			return
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -353,7 +443,11 @@ func handleAgentFileUpload(r io.Reader, w io.Writer, req protocol.FileTransferRe
 		return
 	}
 
-	if err := os.Rename(tmpPath, destPath); err != nil {
+	if err := commitUploadedFile(tmpPath, destPath, req.Overwrite); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			writeFileErr(w, "ERR_ALREADY_EXISTS", fmt.Sprintf("file %s already exists and overwrite=false", destPath))
+			return
+		}
 		writeFileErr(w, "ERR_COMMIT_FILE", err.Error())
 		return
 	}

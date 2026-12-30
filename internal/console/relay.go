@@ -4,8 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,10 +74,13 @@ type Relay struct {
 	store         *Store
 	publicUDPIP   string
 	publicPort    int
+	viewerHost    string
+	viewerSecret  []byte
 	streamOpener  StreamOpener
 	onViewerState func(sessionID string, connected bool)
 
 	mu           sync.RWMutex
+	launchTokens map[string]*viewerLaunchToken
 	routes       map[string]*RelayRoute
 	byUUID       map[[16]byte]*RelayRoute
 	byUfrag      map[string]*RelayRoute
@@ -95,8 +103,9 @@ func NewRelay(store *Store, publicUDPIP string, publicPort int) *Relay {
 		store:       store,
 		publicUDPIP: publicUDPIP,
 		publicPort:  publicPort,
-		routes:      make(map[string]*RelayRoute),
-		byUUID:      make(map[[16]byte]*RelayRoute),
+		routes:       make(map[string]*RelayRoute),
+		launchTokens: make(map[string]*viewerLaunchToken),
+		byUUID:       make(map[[16]byte]*RelayRoute),
 		byUfrag:     make(map[string]*RelayRoute),
 		byBrowser:   make(map[string]*RelayRoute),
 		streams:     make(map[string]map[io.Closer]struct{}),
@@ -525,7 +534,7 @@ func (rl *Relay) handleAgentPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPWri
 		}
 	case protocol.FrameTypeMedia:
 		seq, media, err := protocol.DecodeMediaPayload(frame.Payload)
-		if err != nil {
+		if err != nil || len(media) > protocol.MaxUDPMediaPayloadBytes {
 			slog.Debug("UDP relay dropped malformed agent media frame", "session_id", sessID, "src", srcAddr.String(), "error", err)
 			return
 		}
@@ -653,12 +662,12 @@ func (rl *Relay) handleBrowserPacket(srcAddr *net.UDPAddr, pkt []byte, conn UDPW
 		slog.Debug("UDP relay forwarding browser media to agent", "session_id", sessID, "browser_addr", srcAddr.String(), "agent_addr", agentAddr.String(), "bytes", len(pkt))
 	}
 
-	if agentAddr == nil || len(hmacKey) == 0 || conn == nil {
+	if agentAddr == nil || len(hmacKey) == 0 || conn == nil || len(pkt) > protocol.MaxUDPMediaPayloadBytes {
 		return
 	}
 	seq := route.outboundSeq.Add(1)
 	wrapped := protocol.EncodeMediaPayload(seq, pkt)
-	framed := protocol.EncodeUDPFrame(protocol.FrameTypeMedia, sessionUUID, hmacKey, wrapped)
+	framed := protocol.EncodeUDPFrame(protocol.FrameTypeMediaC2A, sessionUUID, hmacKey, wrapped)
 	_, _ = conn.WriteToUDP(framed, agentAddr)
 }
 
@@ -963,7 +972,7 @@ func (rl *Relay) ServeViewer(w http.ResponseWriter, r *http.Request, id *Identit
 			w.Header().Add(k, v)
 		}
 	}
-	w.Header().Set("Content-Security-Policy", buildViewerCSP(r, viewerBase))
+	w.Header().Set("Content-Security-Policy", buildViewerCSP(r, viewerBase, rl.isIsolatedViewerHost(r.Host)))
 	slog.Debug("viewer proxy response",
 		"session_id", sessionID,
 		"sub_path", subPath,
@@ -1185,7 +1194,7 @@ func filterViewerRequestHeaders(in http.Header, isUpgrade bool) http.Header {
 	return out
 }
 
-func buildViewerCSP(r *http.Request, viewerBase string) string {
+func buildViewerCSP(r *http.Request, viewerBase string, isolatedHost bool) string {
 	scheme := "http"
 	wsScheme := "ws"
 	if isHTTPSRequest(r) {
@@ -1196,8 +1205,20 @@ func buildViewerCSP(r *http.Request, viewerBase string) string {
 	origin := scheme + "://" + host
 	wsOrigin := wsScheme + "://" + host
 	sessionID := strings.TrimPrefix(viewerBase, "/viewer/")
+	if isolatedHost {
+		return fmt.Sprintf(
+			"default-src 'self'; script-src %s%s/ 'unsafe-inline'; style-src %s%s/ 'unsafe-inline'; img-src %s%s/ data: blob:; media-src %s%s/ blob:; font-src %s%s/ data:; connect-src %s%s/ %s%s/; form-action 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+			origin, viewerBase,
+			origin, viewerBase,
+			origin, viewerBase,
+			origin, viewerBase,
+			origin, viewerBase,
+			origin, viewerBase,
+			wsOrigin, viewerBase,
+		)
+	}
 	return fmt.Sprintf(
-		"default-src 'self'; script-src %s%s/ 'unsafe-inline'; style-src %s%s/ 'unsafe-inline'; img-src %s%s/ data: blob:; media-src %s%s/ blob:; font-src %s%s/ data:; connect-src %s%s/ %s%s/ %s/api/sessions/%s/ %s/api/pam/; frame-src 'none'; child-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+		"default-src 'self'; script-src %s%s/ 'unsafe-inline'; style-src %s%s/ 'unsafe-inline'; img-src %s%s/ data: blob:; media-src %s%s/ blob:; font-src %s%s/ data:; connect-src %s%s/ %s%s/ %s/api/sessions/%s/ %s/api/pam/; form-action 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
 		origin, viewerBase,
 		origin, viewerBase,
 		origin, viewerBase,
@@ -1208,6 +1229,197 @@ func buildViewerCSP(r *http.Request, viewerBase string) string {
 		origin, sessionID,
 		origin,
 	)
+}
+
+const viewerCookieName = "tier2_viewer"
+
+type viewerLaunchToken struct {
+	SessionID     string
+	Subject       string
+	Role          string
+	UserSessionID string
+	ExpiresAt     time.Time
+	TokenExp      time.Time
+}
+
+type viewerCookiePayload struct {
+	SessionID     string `json:"sid"`
+	Subject       string `json:"sub"`
+	Role          string `json:"role"`
+	UserSessionID string `json:"usid"`
+	ExpiresAt     int64  `json:"exp"`
+}
+
+func normalizeHost(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	h = strings.TrimPrefix(h, "https://")
+	h = strings.TrimPrefix(h, "http://")
+	if i := strings.IndexByte(h, '/'); i >= 0 {
+		h = h[:i]
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return strings.ToLower(host)
+	}
+	return h
+}
+
+// ConfigureViewerHost sets the dedicated origin hostname for /viewer/ isolation and signing secret.
+func (rl *Relay) ConfigureViewerHost(host string, secret []byte) {
+	rl.mu.Lock()
+	rl.viewerHost = strings.TrimSpace(host)
+	if len(secret) >= 32 {
+		rl.viewerSecret = append([]byte(nil), secret...)
+	}
+	rl.mu.Unlock()
+}
+
+func (rl *Relay) isIsolatedViewerHost(reqHost string) bool {
+	rl.mu.RLock()
+	vh := rl.viewerHost
+	rl.mu.RUnlock()
+	return vh != "" && normalizeHost(vh) == normalizeHost(reqHost)
+}
+
+func (rl *Relay) viewerHostAddr() string {
+	rl.mu.RLock()
+	vh := rl.viewerHost
+	rl.mu.RUnlock()
+	return strings.TrimSpace(vh)
+}
+
+// MintViewerLaunchToken creates a single-use 30s handoff token redirecting an authenticated operator to viewer_public_host.
+func (rl *Relay) MintViewerLaunchToken(sessID, subject, role, userSessionID string, sessExpiresAt time.Time) (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	tok := base64.RawURLEncoding.EncodeToString(raw)
+	sum := sha256.Sum256([]byte(tok))
+	hash := hex.EncodeToString(sum[:])
+	now := time.Now().UTC()
+	rl.mu.Lock()
+	if rl.launchTokens == nil {
+		rl.launchTokens = make(map[string]*viewerLaunchToken)
+	}
+	for k, v := range rl.launchTokens {
+		if now.After(v.TokenExp) {
+			delete(rl.launchTokens, k)
+		}
+	}
+	rl.launchTokens[hash] = &viewerLaunchToken{
+		SessionID:     sessID,
+		Subject:       subject,
+		Role:          role,
+		UserSessionID: userSessionID,
+		ExpiresAt:     sessExpiresAt,
+		TokenExp:      now.Add(30 * time.Second),
+	}
+	rl.mu.Unlock()
+	return tok, nil
+}
+
+// ConsumeViewerLaunchToken atomically consumes a single-use viewer launch token bound to sessID.
+func (rl *Relay) ConsumeViewerLaunchToken(tok, sessID string) (*Identity, time.Time, bool) {
+	tok = strings.TrimSpace(tok)
+	if tok == "" || sessID == "" {
+		return nil, time.Time{}, false
+	}
+	sum := sha256.Sum256([]byte(tok))
+	hash := hex.EncodeToString(sum[:])
+	now := time.Now().UTC()
+	rl.mu.Lock()
+	entry, ok := rl.launchTokens[hash]
+	if ok {
+		delete(rl.launchTokens, hash)
+	}
+	rl.mu.Unlock()
+	if !ok || now.After(entry.TokenExp) || now.After(entry.ExpiresAt) || entry.SessionID != sessID {
+		return nil, time.Time{}, false
+	}
+	return &Identity{
+		SessionID: entry.UserSessionID,
+		Subject:   entry.Subject,
+		Role:      entry.Role,
+		Provider:  "viewer",
+		ExpiresAt: entry.ExpiresAt.Format(time.RFC3339),
+	}, entry.ExpiresAt, true
+}
+
+func (rl *Relay) viewerSigningKey() []byte {
+	rl.mu.RLock()
+	defer rl.mu.RUnlock()
+	if len(rl.viewerSecret) >= 32 {
+		return rl.viewerSecret
+	}
+	return nil
+}
+
+func (rl *Relay) issueViewerCookie(w http.ResponseWriter, r *http.Request, sessID string, id *Identity, expiresAt time.Time) error {
+	key := rl.viewerSigningKey()
+	if len(key) < 32 {
+		return errors.New("viewer signing key unavailable")
+	}
+	raw, err := json.Marshal(viewerCookiePayload{
+		SessionID:     sessID,
+		Subject:       id.Subject,
+		Role:          id.Role,
+		UserSessionID: id.SessionID,
+		ExpiresAt:     expiresAt.UTC().Unix(),
+	})
+	if err != nil {
+		return err
+	}
+	enc := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("t2v:" + enc))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	http.SetCookie(w, &http.Cookie{
+		Name:     viewerCookieName,
+		Value:    enc + "." + sig,
+		Path:     "/viewer/" + sessID + "/",
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+		Expires:  expiresAt.UTC(),
+	})
+	return nil
+}
+
+func (rl *Relay) authenticateViewerCookie(r *http.Request, sessID string) (*Identity, bool) {
+	key := rl.viewerSigningKey()
+	if len(key) < 32 || sessID == "" {
+		return nil, false
+	}
+	c, err := r.Cookie(viewerCookieName)
+	if err != nil || c == nil {
+		return nil, false
+	}
+	enc, sigStr, ok := strings.Cut(c.Value, ".")
+	if !ok {
+		return nil, false
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("t2v:" + enc))
+	expected := mac.Sum(nil)
+	gotSig, err := base64.RawURLEncoding.DecodeString(sigStr)
+	if err != nil || subtle.ConstantTimeCompare(expected, gotSig) != 1 {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil {
+		return nil, false
+	}
+	var p viewerCookiePayload
+	if json.Unmarshal(raw, &p) != nil || p.SessionID != sessID || time.Now().UTC().Unix() >= p.ExpiresAt {
+		return nil, false
+	}
+	return &Identity{
+		SessionID: p.UserSessionID,
+		Subject:   p.Subject,
+		Role:      p.Role,
+		Provider:  "viewer",
+		ExpiresAt: time.Unix(p.ExpiresAt, 0).UTC().Format(time.RFC3339),
+	}, true
 }
 
 func rewriteViewerLocation(loc, viewerBase string) string {

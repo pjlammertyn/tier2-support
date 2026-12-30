@@ -18,6 +18,11 @@ func RunGrantDesktopSID(_ []string) int {
 	return 1
 }
 
+// RunRevokeDesktopSID is unsupported on non-Windows hosts.
+func RunRevokeDesktopSID(_ []string) int {
+	return 1
+}
+
 func (a *Agent) listElevatedApps() []protocol.ElevatedAppInfo {
 	a.mu.Lock()
 	defer a.mu.Unlock()

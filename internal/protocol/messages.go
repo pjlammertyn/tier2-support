@@ -172,6 +172,7 @@ func ReadFrame(r io.Reader) (Envelope, error) {
 		return Envelope{}, fmt.Errorf("invalid control frame length: %d", length)
 	}
 	buf := make([]byte, length)
+	defer clear(buf)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return Envelope{}, fmt.Errorf("reading control frame payload: %w", err)
 	}

@@ -81,6 +81,7 @@ type ServerConfig struct {
 	ListenHTTPS      string   `toml:"listen_https"`
 	ListenUDP        string   `toml:"listen_udp"`
 	PublicHost       string   `toml:"public_host"`
+	ViewerPublicHost string   `toml:"viewer_public_host"`
 	PublicUDPIP      string   `toml:"public_udp_ip"`
 	TLSCertPath      string   `toml:"tls_cert_path"`
 	TLSKeyPath       string   `toml:"tls_key_path"`
@@ -168,6 +169,7 @@ type ADConfig struct {
 	UserFilter          string `toml:"user_filter"`
 	ResolveNestedGroups bool   `toml:"resolve_nested_groups"`
 	RequireTOTPStepUp   bool   `toml:"require_totp_stepup"`
+	AllowSelfEnrollTOTP bool   `toml:"allow_self_enroll_totp"`
 }
 
 // RBACConfig maps IdP/AD groups and claims to Console roles.
@@ -427,6 +429,7 @@ func applyConsoleEnvOverrides(cfg *ConsoleConfig) {
 	overrideString("TIER2_SERVER_LISTEN_HTTPS", &cfg.Server.ListenHTTPS)
 	overrideString("TIER2_SERVER_LISTEN_UDP", &cfg.Server.ListenUDP)
 	overrideString("TIER2_SERVER_PUBLIC_HOST", &cfg.Server.PublicHost)
+	overrideString("TIER2_SERVER_VIEWER_PUBLIC_HOST", &cfg.Server.ViewerPublicHost)
 	overrideString("TIER2_SERVER_PUBLIC_UDP_IP", &cfg.Server.PublicUDPIP)
 	overrideString("TIER2_SERVER_TLS_CERT_PATH", &cfg.Server.TLSCertPath)
 	overrideString("TIER2_SERVER_TLS_KEY_PATH", &cfg.Server.TLSKeyPath)
@@ -471,6 +474,7 @@ func applyConsoleEnvOverrides(cfg *ConsoleConfig) {
 	overrideString("TIER2_AUTH_AD_USER_FILTER", &cfg.Auth.AD.UserFilter)
 	overrideBool("TIER2_AUTH_AD_RESOLVE_NESTED_GROUPS", &cfg.Auth.AD.ResolveNestedGroups)
 	overrideBool("TIER2_AUTH_AD_REQUIRE_TOTP_STEPUP", &cfg.Auth.AD.RequireTOTPStepUp)
+	overrideBool("TIER2_AUTH_AD_ALLOW_SELF_ENROLL_TOTP", &cfg.Auth.AD.AllowSelfEnrollTOTP)
 
 	overrideCSV("TIER2_RBAC_ADMIN_GROUPS", &cfg.RBAC.AdminGroups)
 	overrideCSV("TIER2_RBAC_TECHNICIAN_GROUPS", &cfg.RBAC.TechnicianGroups)

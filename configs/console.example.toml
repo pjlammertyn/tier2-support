@@ -18,6 +18,9 @@
 listen_https = "0.0.0.0:443"
 listen_udp = "0.0.0.0:3478"
 public_host = "tier2.internal.lan"
+# Dedicated origin hostname for /viewer/ isolation (strongly recommended in production)
+# Env: TIER2_SERVER_VIEWER_PUBLIC_HOST
+viewer_public_host = ""
 public_udp_ip = "10.0.50.10"
 tls_cert_path = "/etc/tier2-support/certs/console.crt"
 tls_key_path = "/etc/tier2-support/certs/console.key"
@@ -87,6 +90,8 @@ bind_password = "" # Inject via TIER2_AUTH_AD_BIND_PASSWORD
 user_filter = "(&(objectCategory=person)(objectClass=user)(sAMAccountName=%s))"
 resolve_nested_groups = true # Uses OID 1.2.840.113556.1.4.1941 (LDAP_MATCHING_RULE_IN_CHAIN)
 require_totp_stepup = true   # Enforces local WebAuthn/TOTP second factor for direct AD logins
+# Allow users to self-enroll TOTP with password only (keep false in production; provision via admin API)
+allow_self_enroll_totp = false
 
 [rbac]
 # Precedence order: admin > technician > auditor

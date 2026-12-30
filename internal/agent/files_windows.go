@@ -3,12 +3,16 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -16,6 +20,139 @@ import (
 
 	"tier2-support/internal/protocol"
 )
+
+func validateNoReparsePoints(target string) error {
+	clean := filepath.Clean(target)
+	if clean == "" {
+		return nil
+	}
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	rest = strings.TrimLeft(rest, `\/`)
+	cur := vol + `\`
+	parts := []string{cur}
+	if rest != "" {
+		for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' }) {
+			cur = filepath.Join(cur, seg)
+			parts = append(parts, cur)
+		}
+	}
+	for _, p := range parts {
+		ptr, err := windows.UTF16PtrFromString(p)
+		if err != nil {
+			return err
+		}
+		attrs, err := windows.GetFileAttributes(ptr)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+				continue
+			}
+			return fmt.Errorf("GetFileAttributes(%q): %w", p, err)
+		}
+		if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return fmt.Errorf("reparse points and symlinks are not allowed: %q", p)
+		}
+	}
+	return nil
+}
+
+func openReadOnlyNoShareWrite(cleanPath string) (*os.File, error) {
+	if err := validateNoReparsePoints(cleanPath); err != nil {
+		return nil, err
+	}
+	ptr, err := windows.UTF16PtrFromString(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("reparse points and symlinks are not allowed: %q", cleanPath)
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, errors.New("target path is not a regular file")
+	}
+	return os.NewFile(uintptr(h), cleanPath), nil
+}
+
+func commitUploadedFile(tmpPath, destPath string, overwrite bool) error {
+	if err := validateNoReparsePoints(destPath); err != nil {
+		return err
+	}
+	srcPtr, err := windows.UTF16PtrFromString(filepath.Clean(tmpPath))
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(
+		srcPtr,
+		windows.DELETE|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return err
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New("temporary upload file became a reparse point")
+	}
+
+	destUTF16, err := windows.UTF16FromString(filepath.Clean(destPath))
+	if err != nil {
+		return err
+	}
+	if len(destUTF16) > 0 {
+		destUTF16 = destUTF16[:len(destUTF16)-1] // FileNameLength excludes trailing NUL
+	}
+	nameBytes := len(destUTF16) * 2
+	// FILE_RENAME_INFO layout on 64-bit Windows:
+	//   offset 0:  BOOLEAN ReplaceIfExists (+7 bytes padding)
+	//   offset 8:  HANDLE RootDirectory
+	//   offset 16: DWORD FileNameLength
+	//   offset 20: WCHAR FileName[N]
+	buf := make([]byte, 20+nameBytes)
+	if overwrite {
+		buf[0] = 1
+	}
+	*(*uint32)(unsafe.Pointer(&buf[16])) = uint32(nameBytes)
+	for i, ch := range destUTF16 {
+		buf[20+i*2] = byte(ch)
+		buf[20+i*2+1] = byte(ch >> 8)
+	}
+	err = windows.SetFileInformationByHandle(h, windows.FileRenameInfo, &buf[0], uint32(len(buf)))
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) || errors.Is(err, windows.ERROR_FILE_EXISTS) {
+			return os.ErrExist
+		}
+		return err
+	}
+	return nil
+}
 
 func listRootEntries() []protocol.FileEntry {
 	mask, err := windows.GetLogicalDrives()
@@ -44,7 +181,7 @@ func listRootEntries() []protocol.FileEntry {
 
 // execFileTransferWithPAM authenticates req.Credentials via LogonUserW + TokenLinkedToken and delegates
 // the file operation to an isolated `tier2-agent --file-worker` child process running under that token.
-func execFileTransferWithPAM(stream net.Conn, req protocol.FileTransferRequest) {
+func execFileTransferWithPAM(ctx context.Context, a *Agent, stream net.Conn, req protocol.FileTransferRequest) {
 	primaryToken, displayUser, err := logonElevatedPrimaryToken(req.Credentials)
 	req.Credentials = nil
 	if err != nil {
@@ -59,12 +196,12 @@ func execFileTransferWithPAM(stream net.Conn, req protocol.FileTransferRequest) 
 		return
 	}
 	defer func() { _ = primaryToken.Close() }()
-	execFileTransferWithToken(stream, req, primaryToken, displayUser)
+	execFileTransferWithToken(ctx, a, stream, req, primaryToken, displayUser)
 }
 
 // execFileTransferAsConsoleUser delegates user-context file operations to `--file-worker` running
 // strictly under the active interactive console user's primary token (never LocalSystem).
-func execFileTransferAsConsoleUser(stream net.Conn, req protocol.FileTransferRequest) {
+func execFileTransferAsConsoleUser(ctx context.Context, a *Agent, stream net.Conn, req protocol.FileTransferRequest) {
 	req.Credentials = nil
 	primaryToken, _, displayUser, err := openActiveUserPrimaryToken()
 	if err != nil {
@@ -72,75 +209,128 @@ func execFileTransferAsConsoleUser(stream net.Conn, req protocol.FileTransferReq
 		return
 	}
 	defer func() { _ = primaryToken.Close() }()
-	execFileTransferWithToken(stream, req, primaryToken, displayUser)
+	execFileTransferWithToken(ctx, a, stream, req, primaryToken, displayUser)
 }
 
-func execFileTransferWithToken(stream net.Conn, req protocol.FileTransferRequest, primaryToken windows.Token, displayUser string) {
-
+func execFileTransferWithToken(ctx context.Context, a *Agent, stream net.Conn, req protocol.FileTransferRequest, primaryToken windows.Token, displayUser string) {
 	exePath, err := os.Executable()
 	if err != nil {
 		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("resolving agent executable: %v", err))
 		return
 	}
+	cleanExe := filepath.Clean(exePath)
 
 	hJob, err := createKillOnCloseJob()
 	if err != nil {
 		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("creating job object: %v", err))
 		return
 	}
+	jobID := protocol.NewUUID()
+	a.registerFileWorkerCancel(jobID, func() {
+		_, _, _ = procTerminateJobObject.Call(uintptr(hJob), 1)
+		_ = stream.Close()
+	})
 	defer func() {
+		a.unregisterFileWorkerCancel(jobID)
 		_, _, _ = procTerminateJobObject.Call(uintptr(hJob), 1)
 		_ = windows.CloseHandle(hJob)
 	}()
+
+	var envBlock unsafe.Pointer
+	rEnv, _, envErr := procCreateEnvBlock.Call(uintptr(unsafe.Pointer(&envBlock)), uintptr(primaryToken), 0)
+	if rEnv == 0 || envBlock == nil {
+		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("CreateEnvironmentBlock: %v", envErr))
+		return
+	}
+	defer func() { _, _, _ = procDestroyEnvBlock.Call(uintptr(envBlock)) }()
+
+	exePtr, err := windows.UTF16PtrFromString(cleanExe)
+	if err != nil {
+		writeFileErr(stream, "ERR_FILE_WORKER", err.Error())
+		return
+	}
+	cmdLineStr := buildWindowsCommandLine(cleanExe, []string{"--file-worker"})
+	cmdPtr, err := windows.UTF16PtrFromString(cmdLineStr)
+	if err != nil {
+		writeFileErr(stream, "ERR_FILE_WORKER", err.Error())
+		return
+	}
 
 	sa := windows.SecurityAttributes{
 		Length:        uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		InheritHandle: 1,
 	}
 	var inRead, inWrite, outRead, outWrite windows.Handle
+	closeChild := func() {
+		if inRead != 0 {
+			_ = windows.CloseHandle(inRead)
+			inRead = 0
+		}
+		if outWrite != 0 {
+			_ = windows.CloseHandle(outWrite)
+			outWrite = 0
+		}
+	}
+	closeParent := func() {
+		if inWrite != 0 {
+			_ = windows.CloseHandle(inWrite)
+			inWrite = 0
+		}
+		if outRead != 0 {
+			_ = windows.CloseHandle(outRead)
+			outRead = 0
+		}
+	}
+
+	spawnPipeMu.Lock()
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			spawnPipeMu.Unlock()
+		}
+	}
+	defer unlock()
+
 	if err := windows.CreatePipe(&inRead, &inWrite, &sa, 0); err != nil {
 		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("CreatePipe stdin: %v", err))
 		return
 	}
 	if err := windows.CreatePipe(&outRead, &outWrite, &sa, 0); err != nil {
-		_ = windows.CloseHandle(inRead)
-		_ = windows.CloseHandle(inWrite)
+		closeChild()
+		closeParent()
 		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("CreatePipe stdout: %v", err))
 		return
 	}
 	_ = windows.SetHandleInformation(inWrite, windows.HANDLE_FLAG_INHERIT, 0)
 	_ = windows.SetHandleInformation(outRead, windows.HANDLE_FLAG_INHERIT, 0)
 
-	cmdLineStr := buildWindowsCommandLine(exePath, []string{"--file-worker"})
-	cmdPtr, err := windows.UTF16PtrFromString(cmdLineStr)
-	if err != nil {
-		_ = windows.CloseHandle(inRead)
-		_ = windows.CloseHandle(inWrite)
-		_ = windows.CloseHandle(outRead)
-		_ = windows.CloseHandle(outWrite)
-		writeFileErr(stream, "ERR_FILE_WORKER", err.Error())
+	attrBuf, attrPtr, handleList, cleanupAttr, attrErr := createHandleListAttr(inRead, outWrite)
+	if attrErr != nil {
+		closeChild()
+		closeParent()
+		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("CreateProcess attribute list: %v", attrErr))
 		return
 	}
+	defer cleanupAttr()
 
 	// Keep si.Desktop == nil for Session 0 PAM tokens to avoid STATUS_DLL_INIT_FAILED (0xC0000142).
-	si := windows.StartupInfo{
-		Cb:        uint32(unsafe.Sizeof(windows.StartupInfo{})),
-		Flags:     windows.STARTF_USESTDHANDLES,
-		StdInput:  inRead,
-		StdOutput: outWrite,
-		StdErr:    windows.InvalidHandle,
+	siEx := startupInfoExW{
+		StartupInfo: windows.StartupInfo{
+			Cb:        uint32(unsafe.Sizeof(startupInfoExW{})),
+			Flags:     windows.STARTF_USESTDHANDLES,
+			StdInput:  inRead,
+			StdOutput: outWrite,
+			StdErr:    windows.InvalidHandle,
+		},
+		AttributeList: attrPtr,
 	}
-	var envBlock unsafe.Pointer
-	flags := uint32(windows.CREATE_NO_WINDOW)
-	if rEnv, _, _ := procCreateEnvBlock.Call(uintptr(unsafe.Pointer(&envBlock)), uintptr(primaryToken), 0); rEnv != 0 {
-		flags |= windows.CREATE_UNICODE_ENVIRONMENT
-		defer func() { _, _, _ = procDestroyEnvBlock.Call(uintptr(envBlock)) }()
-	}
+	flags := uint32(windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED | extendedStartupInfoPresent)
 
 	var pi windows.ProcessInformation
 	err = windows.CreateProcessAsUser(
 		primaryToken,
-		nil,
+		exePtr,
 		cmdPtr,
 		nil,
 		nil,
@@ -148,25 +338,51 @@ func execFileTransferWithToken(stream net.Conn, req protocol.FileTransferRequest
 		flags,
 		(*uint16)(envBlock),
 		nil,
-		&si,
+		&siEx.StartupInfo,
 		&pi,
 	)
-	_ = windows.CloseHandle(inRead)
-	_ = windows.CloseHandle(outWrite)
+	runtime.KeepAlive(handleList)
+	runtime.KeepAlive(attrBuf)
+	closeChild()
+	unlock()
 	if err != nil {
-		_ = windows.CloseHandle(inWrite)
-		_ = windows.CloseHandle(outRead)
+		closeParent()
 		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("CreateProcessAsUser(--file-worker): %v", err))
 		return
 	}
-	_ = windows.CloseHandle(pi.Thread)
 	defer func() { _ = windows.CloseHandle(pi.Process) }()
-	_, _, _ = procAssignProcessToJobObject.Call(uintptr(hJob), uintptr(pi.Process))
+	if okAssign, _, assignErr := procAssignProcessToJobObject.Call(uintptr(hJob), uintptr(pi.Process)); okAssign == 0 {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Thread)
+		closeParent()
+		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("AssignProcessToJobObject: %v", assignErr))
+		return
+	}
+	if _, resumeErr := windows.ResumeThread(pi.Thread); resumeErr != nil {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Thread)
+		closeParent()
+		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("ResumeThread: %v", resumeErr))
+		return
+	}
+	_ = windows.CloseHandle(pi.Thread)
 
 	slog.Debug("agent spawned PAM file worker", "op", req.Op, "pam_user", displayUser, "pid", pi.ProcessId)
 
 	childIn := os.NewFile(uintptr(inWrite), "file-worker-in")
 	childOut := os.NewFile(uintptr(outRead), "file-worker-out")
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_, _, _ = procTerminateJobObject.Call(uintptr(hJob), 1)
+			_ = childIn.Close()
+			_ = childOut.Close()
+			_ = stream.Close()
+		case <-watchDone:
+		}
+	}()
 	defer func() {
 		_ = childIn.Close()
 		_ = childOut.Close()
@@ -177,8 +393,10 @@ func execFileTransferWithToken(stream net.Conn, req protocol.FileTransferRequest
 		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("marshaling file worker request: %v", err))
 		return
 	}
-	if err := protocol.WriteFrame(childIn, reqEnv); err != nil {
-		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("writing request to file worker: %v", err))
+	wErr := protocol.WriteFrame(childIn, reqEnv)
+	clear(reqEnv.Payload)
+	if wErr != nil {
+		writeFileErr(stream, "ERR_FILE_WORKER", fmt.Sprintf("writing request to file worker: %v", wErr))
 		return
 	}
 

@@ -69,13 +69,22 @@ type PlatformOps interface {
 	ApplyUpdate(ctx context.Context, httpClient *http.Client, cfg *config.AgentConfig, configPath string, cmd protocol.DeployUpdateCommand) error
 }
 
+type contextAwareUnattendedPrompter interface {
+	PromptUnattendedApprovalContext(ctx context.Context, techName, ticketRef, reason string, proposedStart, proposedEnd time.Time, maxWindowHours, timeoutSeconds int, allowUserUnlock bool) (UnattendedUIDecision, error)
+}
+
+type versionAwareUpdater interface {
+	ApplyUpdateWithVersion(ctx context.Context, httpClient *http.Client, cfg *config.AgentConfig, configPath, currentVersion string, cmd protocol.DeployUpdateCommand) error
+}
+
 type activeSessionState struct {
-	id          string
-	mode        string
-	runAsSystem bool
-	expiresAt   time.Time
-	banner      BannerHandle
-	cancelTimer context.CancelFunc
+	id             string
+	mode           string
+	approvedByUser string
+	runAsSystem    bool
+	expiresAt      time.Time
+	banner         BannerHandle
+	cancelTimer    context.CancelFunc
 }
 
 // Agent runs on managed endpoints, maintaining outbound mTLS+yamux control, heartbeat, watchdog, and session enforcement.
@@ -96,12 +105,15 @@ type Agent struct {
 	logForwarder         *LogForwarder
 	activeSession        *activeSessionState
 	sessionStarting      bool
+	startCancel          context.CancelFunc
+	killEpoch            uint64
 	lastSessionEndedAt   time.Time
 	unattendedPromptOpen bool
 	pendingGrantID       string
 	pendingPromptCancel  context.CancelFunc
 	consoleBranding      *protocol.SyncBrandingCommand
 	activeTerminals      map[string]context.CancelFunc
+	activeFileWorkers    map[string]context.CancelFunc
 	activeElevatedApps   map[string]*managedElevatedApp
 	uacBroker            *UACBroker
 	termStreamHook       func(context.Context, net.Conn)
@@ -178,6 +190,74 @@ func (a *Agent) SetLogForwarder(f *LogForwarder) {
 	a.mu.Unlock()
 }
 
+func (a *Agent) hasActiveSession() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.activeSession != nil
+}
+
+func (a *Agent) isUnattendedPromptOpen() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.unattendedPromptOpen
+}
+
+func (a *Agent) recordSessionActivityEnd() {
+	a.mu.Lock()
+	a.lastSessionEndedAt = time.Now().UTC()
+	a.mu.Unlock()
+}
+
+func (a *Agent) registerFileWorkerCancel(id string, cancel context.CancelFunc) {
+	a.mu.Lock()
+	if a.activeFileWorkers == nil {
+		a.activeFileWorkers = make(map[string]context.CancelFunc)
+	}
+	a.activeFileWorkers[id] = cancel
+	a.mu.Unlock()
+}
+
+func (a *Agent) unregisterFileWorkerCancel(id string) {
+	a.mu.Lock()
+	delete(a.activeFileWorkers, id)
+	a.mu.Unlock()
+}
+
+func (a *Agent) killAllFileWorkers() {
+	a.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(a.activeFileWorkers))
+	for _, fn := range a.activeFileWorkers {
+		if fn != nil {
+			cancels = append(cancels, fn)
+		}
+	}
+	a.activeFileWorkers = nil
+	a.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+// CheckActiveUnattendedUser stops an active unattended session immediately if a different user logs in or unlocks.
+func (a *Agent) CheckActiveUnattendedUser() {
+	a.mu.Lock()
+	sess := a.activeSession
+	a.mu.Unlock()
+	if sess == nil || sess.mode != protocol.SessionModeUnattended {
+		return
+	}
+	user, state := a.platform.GetActiveConsoleUser()
+	if !isUserSessionAllowedForGrant(sess.approvedByUser, user, state) {
+		slog.Warn("stopping unattended session because another user signed into the console",
+			"session_id", sess.id,
+			"approved_by_user", sess.approvedByUser,
+			"active_user", user,
+			"session_state", state,
+		)
+		a.stopActiveSession(sess.id, "different_user_logged_in")
+	}
+}
+
 // NewAgent builds an Agent wired to TailRemoteCLI, RelayClient, and the OS PlatformOps.
 func NewAgent(cfg *config.AgentConfig, configPath, version string, platform PlatformOps) *Agent {
 	if platform == nil {
@@ -187,12 +267,16 @@ func NewAgent(cfg *config.AgentConfig, configPath, version string, platform Plat
 	if cfg.TailRemote.ExpectedSHA256 != "" || cfg.TailRemote.ExpectedSignerThumbprint != "" {
 		RegisterIntegrityGate(cfg.TailRemote.BinPath, cfg.TailRemote.ExpectedSHA256, cfg.TailRemote.ExpectedSignerThumbprint)
 	}
+	relay := NewRelayClient()
+	if cfg.TailRemote.BinPath != "" {
+		relay.SetExpectedTailRemotePath(cfg.TailRemote.BinPath)
+	}
 	ag := &Agent{
 		cfg:        cfg,
 		configPath: configPath,
 		version:    version,
 		tr:         tr,
-		relay:      NewRelayClient(),
+		relay:      relay,
 		platform:   platform,
 	}
 	ag.applyEffectiveUI()
@@ -281,6 +365,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.httpClient = &http.Client{
 		Timeout:   60 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	backoff := time.Second
@@ -490,6 +577,20 @@ func (a *Agent) sendHeartbeatAndWatchdog(_ context.Context) {
 	}
 
 	user, sessState := a.platform.GetActiveConsoleUser()
+	a.mu.Lock()
+	sessSnap := a.activeSession
+	a.mu.Unlock()
+	if sessSnap != nil && sessSnap.mode == protocol.SessionModeUnattended && !isUserSessionAllowedForGrant(sessSnap.approvedByUser, user, sessState) {
+		slog.Warn("heartbeat guard stopping unattended session because another user signed in",
+			"session_id", sessSnap.id,
+			"approved_by_user", sessSnap.approvedByUser,
+			"active_user", user,
+			"session_state", sessState,
+		)
+		a.stopActiveSession(sessSnap.id, "different_user_logged_in")
+		activeID = ""
+		trRunning = a.platform.IsTailRemoteRunning()
+	}
 	hostname, _ := os.Hostname()
 	a.sendEvent(protocol.MsgHeartbeat, "", protocol.HeartbeatEvent{
 		MachineID:         a.cfg.Identity.MachineID,
@@ -523,8 +624,13 @@ func (a *Agent) HandleEnvelope(ctx context.Context, env protocol.Envelope) {
 		var cmd protocol.RotateTokenCommand
 		if err := env.DecodePayload(&cmd); err == nil {
 			a.mu.Lock()
-			asSystem := a.activeSession != nil && a.activeSession.runAsSystem
+			sess := a.activeSession
+			matches := sess != nil && (cmd.SessionID == "" || sess.id == cmd.SessionID)
+			asSystem := matches && sess.runAsSystem
 			a.mu.Unlock()
+			if !matches {
+				return
+			}
 			if tok, err := a.tr.RotateTokenAs(asSystem); err == nil {
 				a.sendEvent(protocol.MsgSessionReady, env.RequestID, protocol.SessionReadyEvent{
 					SessionID:      cmd.SessionID,
@@ -550,7 +656,12 @@ func (a *Agent) HandleEnvelope(ctx context.Context, env protocol.Envelope) {
 	case protocol.MsgDeployUpdate:
 		var cmd protocol.DeployUpdateCommand
 		if err := env.DecodePayload(&cmd); err == nil {
-			err := a.platform.ApplyUpdate(ctx, a.httpClient, a.cfg, a.configPath, cmd)
+			var err error
+			if vu, ok := a.platform.(versionAwareUpdater); ok {
+				err = vu.ApplyUpdateWithVersion(ctx, a.httpClient, a.cfg, a.configPath, a.version, cmd)
+			} else {
+				err = a.platform.ApplyUpdate(ctx, a.httpClient, a.cfg, a.configPath, cmd)
+			}
 			status := "succeeded"
 			errMsg := ""
 			if err != nil {
@@ -576,10 +687,20 @@ func (a *Agent) HandleEnvelope(ctx context.Context, env protocol.Envelope) {
 	case protocol.MsgEmergencyKill:
 		var cmd protocol.EmergencyKillCommand
 		_ = env.DecodePayload(&cmd)
+		a.mu.Lock()
+		a.killEpoch++
+		startCancel := a.startCancel
+		a.startCancel = nil
+		a.mu.Unlock()
+		if startCancel != nil {
+			startCancel()
+		}
 		a.cancelUnattendedApproval("")
 		a.killAllTerminals()
+		a.killAllFileWorkers()
 		a.killAllElevatedApps()
 		a.cancelStagedUAC()
+		a.relay.StopUDPRelay()
 		a.stopActiveSession("", "emergency_kill")
 		_ = a.platform.KillTailRemoteProcesses()
 	}
@@ -727,23 +848,45 @@ func isUserSessionAllowedForGrant(approvedByUser, activeUser, activeState string
 }
 
 func (a *Agent) handleStartSession(ctx context.Context, reqID string, cmd protocol.StartSessionCommand) {
+	startCtx, startCancel := context.WithCancel(ctx)
 	a.mu.Lock()
 	if a.unattendedPromptOpen || a.activeSession != nil || a.sessionStarting {
 		a.mu.Unlock()
+		startCancel()
 		a.sendEvent(protocol.MsgSessionStopped, reqID, protocol.SessionStoppedEvent{
 			SessionID: cmd.SessionID,
 			Reason:    "session_or_unattended_prompt_active",
 		})
 		return
 	}
+	myEpoch := a.killEpoch
 	a.sessionStarting = true
+	a.startCancel = startCancel
 	a.mu.Unlock()
 	slog.Debug("agent starting session", "session_id", cmd.SessionID, "mode", cmd.SessionMode)
 	defer func() {
+		startCancel()
 		a.mu.Lock()
 		a.sessionStarting = false
+		if a.killEpoch == myEpoch {
+			a.startCancel = nil
+		}
 		a.mu.Unlock()
 	}()
+	isCancelled := func() bool {
+		a.mu.Lock()
+		killed := a.killEpoch != myEpoch
+		a.mu.Unlock()
+		return killed || startCtx.Err() != nil
+	}
+
+	// Clamp session expiry to local policy maximum.
+	if a.cfg.Policy.MaxSessionMinutes > 0 {
+		maxExp := time.Now().UTC().Add(time.Duration(a.cfg.Policy.MaxSessionMinutes) * time.Minute)
+		if cmd.ExpiresAt.IsZero() || cmd.ExpiresAt.After(maxExp) {
+			cmd.ExpiresAt = maxExp
+		}
+	}
 
 	// Binary Integrity Gate.
 	if err := a.platform.VerifyTailRemote(a.cfg.TailRemote.BinPath, a.cfg.TailRemote.ExpectedSHA256, a.cfg.TailRemote.ExpectedSignerThumbprint); err != nil {
@@ -769,16 +912,33 @@ func (a *Agent) handleStartSession(ctx context.Context, reqID string, cmd protoc
 	var prepCh chan prepResult
 	unattended := cmd.SessionMode == protocol.SessionModeUnattended
 	consoleUser, consoleState := a.platform.GetActiveConsoleUser()
-	if unattended && strings.TrimSpace(cmd.ApprovedByUser) != "" && !isUserSessionAllowedForGrant(cmd.ApprovedByUser, consoleUser, consoleState) {
-		slog.Warn("rejecting unattended session because another user is signed into the console",
-			"session_id", cmd.SessionID,
-			"approved_by_user", cmd.ApprovedByUser,
-			"active_user", consoleUser,
-			"session_state", consoleState,
-		)
+	if unattended {
+		if strings.TrimSpace(cmd.ApprovedByUser) == "" {
+			slog.Warn("rejecting unattended session missing approved_by_user", "session_id", cmd.SessionID)
+			a.sendEvent(protocol.MsgSessionStopped, reqID, protocol.SessionStoppedEvent{
+				SessionID: cmd.SessionID,
+				Reason:    "missing_approving_user",
+			})
+			return
+		}
+		if !isUserSessionAllowedForGrant(cmd.ApprovedByUser, consoleUser, consoleState) {
+			slog.Warn("rejecting unattended session because another user is signed into the console",
+				"session_id", cmd.SessionID,
+				"approved_by_user", cmd.ApprovedByUser,
+				"active_user", consoleUser,
+				"session_state", consoleState,
+			)
+			a.sendEvent(protocol.MsgSessionStopped, reqID, protocol.SessionStoppedEvent{
+				SessionID: cmd.SessionID,
+				Reason:    "different_user_logged_in",
+			})
+			return
+		}
+	}
+	if isCancelled() {
 		a.sendEvent(protocol.MsgSessionStopped, reqID, protocol.SessionStoppedEvent{
 			SessionID: cmd.SessionID,
-			Reason:    "different_user_logged_in",
+			Reason:    "emergency_kill",
 		})
 		return
 	}
@@ -948,22 +1108,60 @@ func (a *Agent) handleStartSession(ctx context.Context, reqID string, cmd protoc
 		return
 	}
 
+	if isCancelled() {
+		a.sendEvent(protocol.MsgSessionStopped, reqID, protocol.SessionStoppedEvent{
+			SessionID: cmd.SessionID,
+			Reason:    "emergency_kill",
+		})
+		return
+	}
+
 	var banner BannerHandle
 	if bannerCh != nil {
 		banner = <-bannerCh
 	}
 
+	if isCancelled() {
+		a.relay.StopUDPRelay()
+		_ = a.tr.StopAs(useSystem)
+		_ = a.platform.KillTailRemoteProcesses()
+		if banner != nil {
+			_ = banner.Close()
+		}
+		a.sendEvent(protocol.MsgSessionStopped, reqID, protocol.SessionStoppedEvent{
+			SessionID: cmd.SessionID,
+			Reason:    "emergency_kill",
+		})
+		return
+	}
+
 	timerCtx, timerCancel := context.WithCancel(context.Background())
 	sessState := &activeSessionState{
-		id:          cmd.SessionID,
-		mode:        cmd.SessionMode,
-		runAsSystem: useSystem,
-		expiresAt:   cmd.ExpiresAt,
-		banner:      banner,
-		cancelTimer: timerCancel,
+		id:             cmd.SessionID,
+		mode:           cmd.SessionMode,
+		approvedByUser: strings.TrimSpace(cmd.ApprovedByUser),
+		runAsSystem:    useSystem,
+		expiresAt:      cmd.ExpiresAt,
+		banner:         banner,
+		cancelTimer:    timerCancel,
 	}
 
 	a.mu.Lock()
+	if a.killEpoch != myEpoch {
+		a.mu.Unlock()
+		timerCancel()
+		a.relay.StopUDPRelay()
+		_ = a.tr.StopAs(useSystem)
+		_ = a.platform.KillTailRemoteProcesses()
+		if banner != nil {
+			_ = banner.Close()
+		}
+		a.sendEvent(protocol.MsgSessionStopped, reqID, protocol.SessionStoppedEvent{
+			SessionID: cmd.SessionID,
+			Reason:    "emergency_kill",
+		})
+		return
+	}
 	a.activeSession = sessState
 	a.mu.Unlock()
 
@@ -1056,6 +1254,11 @@ func (a *Agent) stopActiveSessionWithOptions(sessionID, reason string, closeElev
 	sess := a.activeSession
 	if sess == nil || (sessionID != "" && sess.id != sessionID) {
 		a.mu.Unlock()
+		if sessionID == "" {
+			a.cancelStagedUAC()
+			a.killAllFileWorkers()
+			a.relay.StopUDPRelay()
+		}
 		return
 	}
 	a.activeSession = nil
@@ -1065,6 +1268,9 @@ func (a *Agent) stopActiveSessionWithOptions(sessionID, reason string, closeElev
 	if sess.cancelTimer != nil {
 		sess.cancelTimer()
 	}
+	a.killAllTerminals()
+	a.killAllFileWorkers()
+	a.cancelStagedUAC()
 	if closeElevatedApps {
 		a.killAllElevatedApps()
 	}
@@ -1100,6 +1306,7 @@ func (a *Agent) handleServerDisconnect(notifyUser bool) {
 		promptCancel()
 	}
 	a.killAllTerminals()
+	a.killAllFileWorkers()
 	a.killAllElevatedApps()
 	a.cancelStagedUAC()
 
@@ -1120,6 +1327,7 @@ func (a *Agent) handleServerDisconnect(notifyUser bool) {
 // TerminateAttendedOnLockOrLogoff stops active attended sessions, managed terminals, elevated GUI apps, and staged UAC credentials when the Windows desktop locks or logs off.
 func (a *Agent) TerminateAttendedOnLockOrLogoff() {
 	a.killAllTerminals()
+	a.killAllFileWorkers()
 	a.killAllElevatedApps()
 	a.cancelStagedUAC()
 	a.mu.Lock()
@@ -1197,7 +1405,7 @@ func (a *Agent) handleRequestUnattendedApproval(ctx context.Context, reqID strin
 	}()
 
 	maxHours := cmd.MaxWindowHours
-	if maxHours <= 0 {
+	if maxHours <= 0 || (a.cfg.Policy.MaxUserWindowHours > 0 && maxHours > a.cfg.Policy.MaxUserWindowHours) {
 		maxHours = a.cfg.Policy.MaxUserWindowHours
 	}
 	timeoutSecs := cmd.TimeoutSeconds
@@ -1205,16 +1413,32 @@ func (a *Agent) handleRequestUnattendedApproval(ctx context.Context, reqID strin
 		timeoutSecs = a.cfg.Policy.UnattendedApprovalTimeoutSeconds
 	}
 
-	decision, err := a.platform.PromptUnattendedApproval(
-		cmd.TechnicianName,
-		cmd.TicketRef,
-		cmd.Reason,
-		cmd.ProposedStart,
-		cmd.ProposedEnd,
-		maxHours,
-		timeoutSecs,
-		cmd.AllowUserUnlock,
-	)
+	var decision UnattendedUIDecision
+	var err error
+	if capPrompt, ok := a.platform.(contextAwareUnattendedPrompter); ok {
+		decision, err = capPrompt.PromptUnattendedApprovalContext(
+			promptCtx,
+			cmd.TechnicianName,
+			cmd.TicketRef,
+			cmd.Reason,
+			cmd.ProposedStart,
+			cmd.ProposedEnd,
+			maxHours,
+			timeoutSecs,
+			cmd.AllowUserUnlock,
+		)
+	} else {
+		decision, err = a.platform.PromptUnattendedApproval(
+			cmd.TechnicianName,
+			cmd.TicketRef,
+			cmd.Reason,
+			cmd.ProposedStart,
+			cmd.ProposedEnd,
+			maxHours,
+			timeoutSecs,
+			cmd.AllowUserUnlock,
+		)
+	}
 	defer func() {
 		decision.UnlockPassword = ""
 	}()
@@ -1248,9 +1472,6 @@ func (a *Agent) handleRequestUnattendedApproval(ctx context.Context, reqID strin
 
 	consoleUser, _ := a.platform.GetActiveConsoleUser()
 	approvedBy := strings.TrimSpace(consoleUser)
-	if approvedBy == "" {
-		approvedBy = strings.TrimSpace(decision.ApprovedByUser)
-	}
 	if approvedBy == "" {
 		decision.UnlockPassword = ""
 		a.sendEvent(protocol.MsgUnattendedApprovalResult, reqID, protocol.UnattendedApprovalResultEvent{

@@ -67,7 +67,12 @@ void DllAddRef() {
 }
 
 void DllRelease() {
-    --g_dllRefCount;
+    LONG cur = g_dllRefCount.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        if (g_dllRefCount.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return;
+        }
+    }
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReason, LPVOID) {

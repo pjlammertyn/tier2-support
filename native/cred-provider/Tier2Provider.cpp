@@ -202,7 +202,8 @@ public:
             return E_FAIL;
         }
 
-        auto* authBuf = static_cast<BYTE*>(CoTaskMemAlloc(authBufSize));
+        const DWORD allocSize = authBufSize;
+        auto* authBuf = static_cast<BYTE*>(CoTaskMemAlloc(allocSize));
         if (!authBuf) {
             cred.Scrub();
             return E_OUTOFMEMORY;
@@ -215,22 +216,31 @@ public:
             authBuf,
             &authBufSize);
         cred.Scrub();
-        if (!packed) {
-            SecureZeroMemory(authBuf, authBufSize);
+        if (!packed || authBufSize == 0 || authBufSize > allocSize) {
+            SecureZeroMemory(authBuf, allocSize);
             CoTaskMemFree(authBuf);
             return E_FAIL;
         }
 
         ULONG authPackage = 0;
         HANDLE lsaHandle = nullptr;
-        if (LsaConnectUntrusted(&lsaHandle) == 0) {
-            LSA_STRING pkgName{};
-            char pkg[] = NEGOSSP_NAME_A;
-            pkgName.Buffer = pkg;
-            pkgName.Length = static_cast<USHORT>(sizeof(pkg) - 1);
-            pkgName.MaximumLength = static_cast<USHORT>(sizeof(pkg));
-            LsaLookupAuthenticationPackage(lsaHandle, &pkgName, &authPackage);
-            LsaDeregisterLogonProcess(lsaHandle);
+        NTSTATUS lsaStatus = LsaConnectUntrusted(&lsaHandle);
+        if (lsaStatus != 0 || lsaHandle == nullptr) {
+            SecureZeroMemory(authBuf, allocSize);
+            CoTaskMemFree(authBuf);
+            return E_FAIL;
+        }
+        LSA_STRING pkgName{};
+        char pkg[] = NEGOSSP_NAME_A;
+        pkgName.Buffer = pkg;
+        pkgName.Length = static_cast<USHORT>(sizeof(pkg) - 1);
+        pkgName.MaximumLength = static_cast<USHORT>(sizeof(pkg));
+        lsaStatus = LsaLookupAuthenticationPackage(lsaHandle, &pkgName, &authPackage);
+        LsaDeregisterLogonProcess(lsaHandle);
+        if (lsaStatus != 0 || authPackage == 0) {
+            SecureZeroMemory(authBuf, allocSize);
+            CoTaskMemFree(authBuf);
+            return E_FAIL;
         }
 
         pcpcs->ulAuthenticationPackage = authPackage;
@@ -260,6 +270,7 @@ public:
           events_(nullptr),
           adviseCtx_(0),
           pollThread_(nullptr),
+          pollThreadId_(0),
           stopEvent_(nullptr),
           lastReady_(false) {
         InitializeCriticalSection(&cs_);
@@ -362,7 +373,11 @@ public:
         if (!desc) return E_OUTOFMEMORY;
         *desc = kFieldDescriptors[dwIndex];
         desc->pszLabel = nullptr;
-        DuplicateCoString(kFieldDescriptors[dwIndex].pszLabel, &desc->pszLabel);
+        HRESULT hr = DuplicateCoString(kFieldDescriptors[dwIndex].pszLabel, &desc->pszLabel);
+        if (FAILED(hr)) {
+            CoTaskMemFree(desc);
+            return hr;
+        }
         *ppcpfd = desc;
         return S_OK;
     }
@@ -383,7 +398,9 @@ public:
         ProcessIdToSessionId(GetCurrentProcessId(), &sessId);
 
         BrokerStatus st;
-        if (QueryBrokerStatus(sessId, st) && st.ready) {
+        bool ready = QueryBrokerStatus(sessId, st) && st.ready;
+        EnterCriticalSection(&cs_);
+        if (ready) {
             cachedStatus_ = st;
             lastReady_.store(true, std::memory_order_release);
             *pdwCount = 1;
@@ -392,69 +409,140 @@ public:
             cachedStatus_ = BrokerStatus{};
             lastReady_.store(false, std::memory_order_release);
         }
+        LeaveCriticalSection(&cs_);
         return S_OK;
     }
 
     IFACEMETHODIMP GetCredentialAt(DWORD dwIndex, ICredentialProviderCredential** ppcpc) override {
-        if (!ppcpc || dwIndex != 0 || !lastReady_.load(std::memory_order_acquire)) {
+        if (!ppcpc || dwIndex != 0) {
             return E_INVALIDARG;
         }
+        *ppcpc = nullptr;
+        EnterCriticalSection(&cs_);
+        if (!lastReady_.load(std::memory_order_acquire)) {
+            LeaveCriticalSection(&cs_);
+            return E_INVALIDARG;
+        }
+        BrokerStatus snapshot = cachedStatus_;
+        LeaveCriticalSection(&cs_);
         *ppcpc = new (std::nothrow) Tier2Credential(
-            cachedStatus_.domain, cachedStatus_.username, cachedStatus_.ttlRemainingSeconds);
+            snapshot.domain, snapshot.username, snapshot.ttlRemainingSeconds);
         return *ppcpc ? S_OK : E_OUTOFMEMORY;
     }
 
 private:
+    struct PollContext {
+        Tier2Provider* self;
+        HANDLE stopEvent;
+        HMODULE hModule;
+    };
+
     static DWORD WINAPI PollThreadProc(LPVOID param) {
-        auto* self = static_cast<Tier2Provider*>(param);
+        auto* ctx = static_cast<PollContext*>(param);
+        Tier2Provider* self = ctx->self;
+        HANDLE stopEvent = ctx->stopEvent;
+        HMODULE hMod = ctx->hModule;
+        delete ctx;
+
         DWORD sessId = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &sessId);
-        while (WaitForSingleObject(self->stopEvent_, 1000) == WAIT_TIMEOUT) {
+        while (WaitForSingleObject(stopEvent, 1000) == WAIT_TIMEOUT) {
             BrokerStatus st;
-            bool nowReady = QueryBrokerStatus(sessId, st) && st.ready;
+            bool nowReady = QueryBrokerStatus(sessId, st, stopEvent) && st.ready;
+            if (WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+                break;
+            }
             if (nowReady != self->lastReady_.load(std::memory_order_acquire)) {
                 ICredentialProviderEvents* ev = nullptr;
-                UINT_PTR ctx = 0;
+                UINT_PTR adviseCtx = 0;
                 EnterCriticalSection(&self->cs_);
                 if (self->events_) {
                     ev = self->events_;
                     ev->AddRef();
-                    ctx = self->adviseCtx_;
+                    adviseCtx = self->adviseCtx_;
                 }
                 LeaveCriticalSection(&self->cs_);
                 if (ev) {
-                    ev->CredentialsChanged(ctx);
+                    ev->CredentialsChanged(adviseCtx);
                     ev->Release();
                 }
             }
         }
         self->Release();
+        if (stopEvent) {
+            CloseHandle(stopEvent);
+        }
+        if (hMod) {
+            FreeLibraryAndExitThread(hMod, 0);
+        }
         return 0;
     }
 
     void StartPolling() {
-        stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (stopEvent_) {
-            AddRef();
-            pollThread_ = CreateThread(nullptr, 0, PollThreadProc, this, 0, nullptr);
-            if (!pollThread_) {
-                Release();
-            }
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) {
+            return;
         }
+        HANDLE pollStopEv = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &pollStopEv, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            CloseHandle(ev);
+            return;
+        }
+        HMODULE hMod = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&Tier2Provider::PollThreadProc),
+                &hMod)) {
+            CloseHandle(pollStopEv);
+            CloseHandle(ev);
+            return;
+        }
+        auto* ctx = new (std::nothrow) PollContext{this, pollStopEv, hMod};
+        if (!ctx) {
+            FreeLibrary(hMod);
+            CloseHandle(pollStopEv);
+            CloseHandle(ev);
+            return;
+        }
+        AddRef();
+        DWORD tid = 0;
+        HANDLE th = CreateThread(nullptr, 0, PollThreadProc, ctx, 0, &tid);
+        if (!th) {
+            Release();
+            delete ctx;
+            FreeLibrary(hMod);
+            CloseHandle(pollStopEv);
+            CloseHandle(ev);
+            return;
+        }
+        EnterCriticalSection(&cs_);
+        stopEvent_ = ev;
+        pollThread_ = th;
+        pollThreadId_ = tid;
+        LeaveCriticalSection(&cs_);
     }
 
     void StopPolling() {
-        if (stopEvent_) {
-            SetEvent(stopEvent_);
+        EnterCriticalSection(&cs_);
+        HANDLE ev = stopEvent_;
+        HANDLE th = pollThread_;
+        DWORD tid = pollThreadId_;
+        stopEvent_ = nullptr;
+        pollThread_ = nullptr;
+        pollThreadId_ = 0;
+        LeaveCriticalSection(&cs_);
+
+        if (ev) {
+            SetEvent(ev);
         }
-        if (pollThread_) {
-            WaitForSingleObject(pollThread_, 2000);
-            CloseHandle(pollThread_);
-            pollThread_ = nullptr;
+        if (th) {
+            if (tid != GetCurrentThreadId()) {
+                WaitForSingleObject(th, INFINITE);
+            }
+            CloseHandle(th);
         }
-        if (stopEvent_) {
-            CloseHandle(stopEvent_);
-            stopEvent_ = nullptr;
+        if (ev) {
+            CloseHandle(ev);
         }
     }
 
@@ -464,6 +552,7 @@ private:
     ICredentialProviderEvents* events_;
     UINT_PTR adviseCtx_;
     HANDLE pollThread_;
+    DWORD pollThreadId_;
     HANDLE stopEvent_;
     BrokerStatus cachedStatus_;
     std::atomic<bool> lastReady_;

@@ -630,6 +630,7 @@ func TestHandleStartSession_UnattendedActiveUsesUserContext(t *testing.T) {
 		TechnicianName: "Tech",
 		TicketRef:      "INC-101",
 		SessionMode:    protocol.SessionModeUnattended,
+		ApprovedByUser: `AZO\cow-user`,
 		RelayHMACKey:   "00112233445566778899aabbccddeeff",
 		ExpiresAt:      time.Now().Add(time.Minute),
 	})
@@ -681,6 +682,7 @@ func TestHandleStartSession_UnattendedLockedOrLoggedOutUsesSystemFallback(t *tes
 				TechnicianName: "Tech",
 				TicketRef:      "INC-102",
 				SessionMode:    protocol.SessionModeUnattended,
+				ApprovedByUser: `AZO\cow-user`,
 				RelayHMACKey:   "00112233445566778899aabbccddeeff",
 				ExpiresAt:      time.Now().Add(time.Minute),
 			})
@@ -746,6 +748,7 @@ func TestHandleStartSession_UnattendedRetriesSystemFallbackOnUserTokenError(t *t
 		TechnicianName: "Tech",
 		TicketRef:      "INC-103",
 		SessionMode:    protocol.SessionModeUnattended,
+		ApprovedByUser: `AZO\cow-user`,
 		RelayHMACKey:   "00112233445566778899aabbccddeeff",
 		ExpiresAt:      time.Now().Add(time.Minute),
 	})
@@ -788,6 +791,7 @@ func TestHandleStartSession_UnattendedRespectsDisallowSystemFallback(t *testing.
 		TechnicianName:         "Tech",
 		TicketRef:              "INC-104",
 		SessionMode:            protocol.SessionModeUnattended,
+		ApprovedByUser:         `AZO\cow-user`,
 		RelayHMACKey:           "00112233445566778899aabbccddeeff",
 		DisallowSystemFallback: true,
 		ExpiresAt:              time.Now().Add(time.Minute),
@@ -806,6 +810,44 @@ func TestHandleStartSession_UnattendedRespectsDisallowSystemFallback(t *testing.
 	}
 	if len(sysCalls) != 0 {
 		t.Fatalf("expected 0 SYSTEM fallback calls when DisallowSystemFallback=true, got %v", sysCalls)
+	}
+}
+
+func TestHandleStartSession_UnattendedRejectsMissingApprovedByUser(t *testing.T) {
+	cfg := config.DefaultAgentConfig()
+	cfg.Console.UDPRelay = "127.0.0.1:13478"
+	plat := &mockPlatform{
+		consoleUser:  `AZO\cow-user`,
+		consoleState: "active",
+	}
+	ag := NewAgent(cfg, "", "1.0.0", plat)
+
+	c1, c2 := net.Pipe()
+	defer func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	}()
+	ag.SetControlConn(c1)
+
+	go ag.handleStartSession(context.Background(), "req-no-approver", protocol.StartSessionCommand{
+		SessionID:      protocol.NewUUID(),
+		TechnicianName: "Tech",
+		TicketRef:      "INC-105",
+		SessionMode:    protocol.SessionModeUnattended,
+		RelayHMACKey:   "00112233445566778899aabbccddeeff",
+		ExpiresAt:      time.Now().Add(time.Minute),
+	})
+
+	ev := readEnvelopeTimeout(t, c2)
+	if ev.Type != protocol.MsgSessionStopped {
+		t.Fatalf("expected SESSION_STOPPED when approved_by_user is missing, got %s", ev.Type)
+	}
+	var stopped protocol.SessionStoppedEvent
+	if err := json.Unmarshal(ev.Payload, &stopped); err != nil {
+		t.Fatalf("unmarshal stopped: %v", err)
+	}
+	if stopped.Reason != "missing_approving_user" {
+		t.Fatalf("expected reason missing_approving_user, got %q", stopped.Reason)
 	}
 }
 

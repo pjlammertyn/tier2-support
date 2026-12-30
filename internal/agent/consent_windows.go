@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -483,6 +484,7 @@ func DesktopConsentPrompt(techName, ticketRef, reason string, opts UIOptions, ti
 		args = append(args, "--reason", reason)
 	}
 	stdinBytes, _ := json.Marshal(opts)
+	defer clear(stdinBytes)
 	stdout, _, err := RunInActiveUserSessionWithInput(exe, args, stdinBytes)
 	if err != nil {
 		return false, "consent_denied_or_closed", err
@@ -499,6 +501,11 @@ func DesktopConsentPrompt(techName, ticketRef, reason string, opts UIOptions, ti
 
 // DesktopUnattendedPrompt displays the editable Maintenance Window approval UI inside WinSta0\Default.
 func DesktopUnattendedPrompt(techName, ticketRef, reason string, proposedStart, proposedEnd time.Time, maxWindowHours, timeoutSeconds int, allowUserUnlock bool, opts UIOptions) (UnattendedUIDecision, error) {
+	return DesktopUnattendedPromptContext(context.Background(), techName, ticketRef, reason, proposedStart, proposedEnd, maxWindowHours, timeoutSeconds, allowUserUnlock, opts)
+}
+
+// DesktopUnattendedPromptContext displays the Maintenance Window UI and terminates it if ctx is cancelled.
+func DesktopUnattendedPromptContext(ctx context.Context, techName, ticketRef, reason string, proposedStart, proposedEnd time.Time, maxWindowHours, timeoutSeconds int, allowUserUnlock bool, opts UIOptions) (UnattendedUIDecision, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return UnattendedUIDecision{}, err
@@ -518,7 +525,8 @@ func DesktopUnattendedPrompt(techName, ticketRef, reason string, proposedStart, 
 		args = append(args, "--allow-user-unlock")
 	}
 	stdinBytes, _ := json.Marshal(opts)
-	stdout, _, err := RunInActiveUserSessionWithInput(exe, args, stdinBytes)
+	defer clear(stdinBytes)
+	stdout, _, err := RunInActiveUserSessionWithContext(ctx, exe, args, stdinBytes)
 	if err != nil {
 		return UnattendedUIDecision{Granted: false, Reason: "dialog_closed_or_denied"}, nil
 	}

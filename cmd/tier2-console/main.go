@@ -118,7 +118,7 @@ func main() {
 	unattended.StartExpiryReaper(ctx)
 
 	rbac := console.NewRBACResolver(cfg.RBAC)
-	sessions, err := console.NewSessionManager(store, cfg.Server.SessionSecretEnv, cfg.Auth.SessionTTLMinutes)
+	sessions, err := console.NewSessionManagerWithOptions(store, cfg.Server.SessionSecretEnv, cfg.Auth.SessionTTLMinutes, requirePersistentSessionSecret())
 	if err != nil {
 		logger.Error("failed initializing session manager", "error", err)
 		os.Exit(1)

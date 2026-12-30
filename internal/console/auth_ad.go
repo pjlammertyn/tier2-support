@@ -299,6 +299,14 @@ func (a *ADAuthenticator) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		enrollmentURI, verified, err := a.verifyOrEnrollTOTP(r.Context(), canonicalUser, req.TOTPCode)
 		if err != nil {
+			if errors.Is(err, errTOTPEnrollmentApprovalRequired) {
+				_, _ = a.store.AppendAudit(r.Context(), canonicalUser, role, "AUTH_FAIL", "", "", map[string]string{
+					"provider": "ad",
+					"reason":   "totp_enrollment_not_provisioned",
+				})
+				writeJSONError(w, http.StatusForbidden, "ERR_TOTP_ENROLLMENT_REQUIRED", "TOTP enrollment must be provisioned by an administrator")
+				return
+			}
 			writeJSONError(w, http.StatusInternalServerError, "ERR_TOTP_ERROR", "failed to process TOTP step-up")
 			return
 		}
@@ -353,6 +361,36 @@ func (a *ADAuthenticator) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ident)
 }
 
+var errTOTPEnrollmentApprovalRequired = errors.New("TOTP enrollment must be provisioned by an administrator")
+
+// AdminEnrollTOTP provisions or resets an unconfirmed encrypted TOTP secret for username and returns its otpauth URI.
+func (a *ADAuthenticator) AdminEnrollTOTP(ctx context.Context, username string) (string, error) {
+	if a == nil || a.store == nil {
+		return "", errors.New("TOTP store unavailable")
+	}
+	username = strings.ToLower(strings.TrimSpace(username))
+	if username == "" {
+		return "", errors.New("username is required")
+	}
+	plainSecret, genErr := generateTOTPSecret()
+	if genErr != nil {
+		return "", genErr
+	}
+	encSecret, encErr := a.encryptTOTPSecret(username, plainSecret)
+	if encErr != nil {
+		return "", encErr
+	}
+	if _, err := a.store.db.ExecContext(ctx, `
+		INSERT INTO user_totp (username, secret_b32, confirmed, last_used_step)
+		VALUES (?, ?, 0, 0)
+		ON CONFLICT(username) DO UPDATE SET secret_b32 = excluded.secret_b32, confirmed = 0, last_used_step = 0`,
+		username, encSecret,
+	); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("otpauth://totp/Tier2Support:%s?secret=%s&issuer=Tier2Support", url.PathEscape(username), plainSecret), nil
+}
+
 func (a *ADAuthenticator) verifyOrEnrollTOTP(ctx context.Context, username, code string) (enrollmentURI string, ok bool, err error) {
 	username = strings.ToLower(strings.TrimSpace(username))
 	var storedSecret string
@@ -363,18 +401,13 @@ func (a *ADAuthenticator) verifyOrEnrollTOTP(ctx context.Context, username, code
 		username,
 	).Scan(&storedSecret, &confirmed, &lastUsedStep)
 	if errors.Is(err, sql.ErrNoRows) {
-		plainSecret, genErr := generateTOTPSecret()
+		if !a.cfg.AllowSelfEnrollTOTP {
+			return "", false, errTOTPEnrollmentApprovalRequired
+		}
+		uri, genErr := a.AdminEnrollTOTP(ctx, username)
 		if genErr != nil {
 			return "", false, genErr
 		}
-		encSecret, encErr := a.encryptTOTPSecret(username, plainSecret)
-		if encErr != nil {
-			return "", false, encErr
-		}
-		if _, err := a.store.db.ExecContext(ctx, "INSERT INTO user_totp (username, secret_b32, confirmed, last_used_step) VALUES (?, ?, 0, 0)", username, encSecret); err != nil {
-			return "", false, err
-		}
-		uri := fmt.Sprintf("otpauth://totp/Tier2Support:%s?secret=%s&issuer=Tier2Support", url.PathEscape(username), plainSecret)
 		return uri, false, nil
 	}
 	if err != nil {
@@ -436,7 +469,7 @@ func (a *ADAuthenticator) verifyStepUpTOTP(ctx context.Context, id *Identity, co
 		username,
 	).Scan(&storedSecret, &confirmed)
 	if errors.Is(err, sql.ErrNoRows) {
-		if a.authCfg.RequireMFA && a.cfg.RequireTOTPStepUp && id.Provider == "ad" {
+		if a.authCfg.RequireMFA && a.cfg.RequireTOTPStepUp {
 			return http.StatusForbidden, "ERR_TOTP_REQUIRED", "TOTP enrollment is required for this elevated operation", false
 		}
 		return 0, "", "", true
@@ -446,7 +479,7 @@ func (a *ADAuthenticator) verifyStepUpTOTP(ctx context.Context, id *Identity, co
 		return http.StatusServiceUnavailable, "ERR_TOTP_ERROR", "failed verifying TOTP step-up", false
 	}
 	if confirmed == 0 {
-		if a.authCfg.RequireMFA && a.cfg.RequireTOTPStepUp && id.Provider == "ad" {
+		if a.authCfg.RequireMFA && a.cfg.RequireTOTPStepUp {
 			return http.StatusForbidden, "ERR_TOTP_REQUIRED", "TOTP enrollment must be confirmed for this elevated operation", false
 		}
 		return 0, "", "", true
@@ -512,6 +545,9 @@ func (s *Server) verifyStepUpTOTP(ctx context.Context, id *Identity, code string
 		username,
 	).Scan(&secret, &confirmed)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && confirmed == 0) {
+		if s.cfg != nil && s.cfg.Auth.RequireMFA && s.cfg.Auth.AD.RequireTOTPStepUp {
+			return http.StatusForbidden, "ERR_TOTP_REQUIRED", "TOTP enrollment is required for this elevated operation", false
+		}
 		return 0, "", "", true
 	}
 	if err != nil {

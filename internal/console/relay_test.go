@@ -634,3 +634,88 @@ func TestViewerOriginAndSecFetchSiteEnforcement(t *testing.T) {
 		})
 	}
 }
+
+func TestViewerCSPHostIsolationAndAdminOnlyUpdate(t *testing.T) {
+	csp := buildViewerCSP(httptest.NewRequest(http.MethodGet, "https://viewer.tier2.local/viewer/test/", nil), "/viewer/test", true)
+	if !strings.Contains(csp, "form-action 'none'") {
+		t.Fatalf("expected viewer CSP to contain form-action 'none', got %q", csp)
+	}
+
+	srv, store, hub := newTestServer(t)
+	srv.relay.ConfigureViewerHost("viewer.tier2.local", []byte("0123456789abcdef0123456789abcdef"))
+	handler := srv.Handler()
+	m := seedOnlineApprovedMachine(t, store, hub, "VIEWER-ISO")
+	techCookie := issueCookieForTest(t, srv, "tech1", RoleTechnician)
+	adminCookie := issueCookieForTest(t, srv, "adm1", RoleAdmin)
+
+	// Seed active session for tech1.
+	sessID := protocol.NewUUID()
+	if _, err := store.db.ExecContext(t.Context(), `
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, reason, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'tech1', 'Tech 1', 'oidc', 'INC-ISO', 'Viewer isolation test', 'attended', 'granted', 'active', 1, 'tok', 'hmac', ?, ?)`,
+		sessID, m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+	); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	// 1. Main console host redirects /viewer/{id}/ to viewer_public_host with single-use ?t2v=.
+	mainReq := httptest.NewRequest(http.MethodGet, "https://console.tier2.local/viewer/"+sessID+"/", nil)
+	mainReq.Host = "console.tier2.local"
+	mainReq.AddCookie(techCookie)
+	mainRec := httptest.NewRecorder()
+	handler.ServeHTTP(mainRec, mainReq)
+	if mainRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect from main host to viewer host, got %d: %s", mainRec.Code, mainRec.Body.String())
+	}
+	loc := mainRec.Header().Get("Location")
+	if !strings.HasPrefix(loc, "https://viewer.tier2.local/viewer/"+sessID+"/?t2v=") {
+		t.Fatalf("unexpected viewer redirect Location: %q", loc)
+	}
+
+	// 2. Exchanging ?t2v= on viewer_public_host sets scoped tier2_viewer cookie and redirects cleanly.
+	idx := strings.Index(loc, "?t2v=")
+	t2vPath := "https://viewer.tier2.local/viewer/" + sessID + "/" + loc[idx:]
+	exReq := httptest.NewRequest(http.MethodGet, t2vPath, nil)
+	exReq.Host = "viewer.tier2.local"
+	exRec := httptest.NewRecorder()
+	handler.ServeHTTP(exRec, exReq)
+	if exRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 after t2v exchange, got %d: %s", exRec.Code, exRec.Body.String())
+	}
+	var viewerCookie *http.Cookie
+	for _, c := range exRec.Result().Cookies() {
+		if c.Name == viewerCookieName {
+			viewerCookie = c
+		}
+	}
+	if viewerCookie == nil || viewerCookie.Path != "/viewer/"+sessID+"/" {
+		t.Fatalf("expected scoped %s cookie at /viewer/%s/, got %+v", viewerCookieName, sessID, viewerCookie)
+	}
+
+	// 3. Reusing the single-use t2v token must be rejected.
+	replayReq := httptest.NewRequest(http.MethodGet, t2vPath, nil)
+	replayReq.Host = "viewer.tier2.local"
+	replayRec := httptest.NewRecorder()
+	handler.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed t2v token, got %d: %s", replayRec.Code, replayRec.Body.String())
+	}
+
+	// 4. Non-/viewer/ API requests on viewer_public_host are blocked with 403 ERR_VIEWER_HOST_ONLY.
+	apiReq := httptest.NewRequest(http.MethodGet, "https://viewer.tier2.local/api/machines", nil)
+	apiReq.Host = "viewer.tier2.local"
+	apiReq.AddCookie(adminCookie)
+	apiRec := httptest.NewRecorder()
+	handler.ServeHTTP(apiRec, apiReq)
+	if apiRec.Code != http.StatusForbidden || !strings.Contains(apiRec.Body.String(), "ERR_VIEWER_HOST_ONLY") {
+		t.Fatalf("expected 403 ERR_VIEWER_HOST_ONLY on viewer host API path, got %d: %s", apiRec.Code, apiRec.Body.String())
+	}
+
+	// 5. POST /api/machines/{id}/update rejects technician with 403.
+	updTech := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/update", techCookie, map[string]string{
+		"release_id": protocol.NewUUID(),
+	})
+	if updTech.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for technician calling /update, got %d: %s", updTech.Code, updTech.Body.String())
+	}
+}

@@ -65,6 +65,10 @@ func (p *defaultPlatformOps) PromptUnattendedApproval(techName, ticketRef, reaso
 	return DesktopUnattendedPrompt(techName, ticketRef, reason, proposedStart, proposedEnd, maxWindowHours, timeoutSeconds, allowUserUnlock, p.snapshotUIOptions())
 }
 
+func (p *defaultPlatformOps) PromptUnattendedApprovalContext(ctx context.Context, techName, ticketRef, reason string, proposedStart, proposedEnd time.Time, maxWindowHours, timeoutSeconds int, allowUserUnlock bool) (UnattendedUIDecision, error) {
+	return DesktopUnattendedPromptContext(ctx, techName, ticketRef, reason, proposedStart, proposedEnd, maxWindowHours, timeoutSeconds, allowUserUnlock, p.snapshotUIOptions())
+}
+
 func (p *defaultPlatformOps) ShowBanner(techName, ticketRef string, unattended bool) (BannerHandle, error) {
 	return DesktopBannerProcess(techName, ticketRef, unattended, p.snapshotUIOptions())
 }
@@ -75,4 +79,8 @@ func (p *defaultPlatformOps) ShowDisconnectNotice(title, heading, message string
 
 func (*defaultPlatformOps) ApplyUpdate(ctx context.Context, httpClient *http.Client, cfg *config.AgentConfig, configPath string, cmd protocol.DeployUpdateCommand) error {
 	return ApplyUpdate(ctx, httpClient, cfg, configPath, cmd)
+}
+
+func (*defaultPlatformOps) ApplyUpdateWithVersion(ctx context.Context, httpClient *http.Client, cfg *config.AgentConfig, configPath, currentVersion string, cmd protocol.DeployUpdateCommand) error {
+	return ApplyUpdateWithCurrentVersion(ctx, httpClient, cfg, configPath, currentVersion, cmd)
 }

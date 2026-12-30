@@ -120,13 +120,26 @@ var (
 // VerifyBinaryIntegrity verifies filePath's SHA-256 digest and Windows Authenticode signature/thumbprint
 // while holding the file open with FILE_SHARE_READ to prevent TOCTOU swapping.
 func VerifyBinaryIntegrity(filePath, expectedSHA256, expectedThumbprint string) error {
+	hFile, err := VerifyBinaryIntegrityLocked(filePath, expectedSHA256, expectedThumbprint)
+	if hFile != 0 {
+		_ = windows.CloseHandle(hFile)
+	}
+	return err
+}
+
+// VerifyBinaryIntegrityLocked verifies filePath and returns the open FILE_SHARE_READ handle on success
+// so callers can hold it across CreateProcessAsUser to prevent check-to-exec swapping.
+func VerifyBinaryIntegrityLocked(filePath, expectedSHA256, expectedThumbprint string) (windows.Handle, error) {
 	cleanPath := filepath.Clean(filePath)
 	normSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
 	normThumb := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(expectedThumbprint), ":", ""))
+	if normSHA == "" && normThumb == "" {
+		return 0, fmt.Errorf("integrity verification requires at least one pinned SHA-256 digest or Authenticode thumbprint for %q", filePath)
+	}
 
 	pathPtr, err := windows.UTF16PtrFromString(cleanPath)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	hFile, err := windows.CreateFile(
 		pathPtr,
@@ -134,13 +147,21 @@ func VerifyBinaryIntegrity(filePath, expectedSHA256, expectedThumbprint string) 
 		windows.FILE_SHARE_READ,
 		nil,
 		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,
 	)
 	if err != nil {
-		return fmt.Errorf("opening %q for integrity verification: %w", filePath, err)
+		return 0, fmt.Errorf("opening %q for integrity verification: %w", filePath, err)
 	}
-	defer func() { _ = windows.CloseHandle(hFile) }()
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(hFile, &fi); err != nil {
+		_ = windows.CloseHandle(hFile)
+		return 0, fmt.Errorf("inspecting %q: %w", filePath, err)
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(hFile)
+		return 0, fmt.Errorf("refusing integrity verification on reparse point %q", filePath)
+	}
 
 	if normSHA != "" {
 		hasher := sha256.New()
@@ -155,7 +176,8 @@ func VerifyBinaryIntegrity(filePath, expectedSHA256, expectedThumbprint string) 
 				if errors.Is(rErr, windows.ERROR_HANDLE_EOF) {
 					break
 				}
-				return fmt.Errorf("computing SHA-256 for %q: %w", filePath, rErr)
+				_ = windows.CloseHandle(hFile)
+				return 0, fmt.Errorf("computing SHA-256 for %q: %w", filePath, rErr)
 			}
 			if n == 0 {
 				break
@@ -163,17 +185,19 @@ func VerifyBinaryIntegrity(filePath, expectedSHA256, expectedThumbprint string) 
 		}
 		actualSHA := hex.EncodeToString(hasher.Sum(nil))
 		if !strings.EqualFold(actualSHA, normSHA) {
-			return fmt.Errorf("SHA-256 mismatch for %q: got %s, want %s", filePath, actualSHA, expectedSHA256)
+			_ = windows.CloseHandle(hFile)
+			return 0, fmt.Errorf("SHA-256 mismatch for %q: got %s, want %s", filePath, actualSHA, expectedSHA256)
 		}
 		_, _ = windows.SetFilePointer(hFile, 0, nil, windows.FILE_BEGIN)
 	}
 
 	if normThumb != "" {
 		if err := verifyAuthenticodeHandle(filePath, pathPtr, hFile, normThumb); err != nil {
-			return err
+			_ = windows.CloseHandle(hFile)
+			return 0, err
 		}
 	}
-	return nil
+	return hFile, nil
 }
 
 // VerifyAuthenticode validates the Authenticode signature via WinVerifyTrust and checks the leaf signer thumbprint.
@@ -353,9 +377,60 @@ func resolveWinAppPath(binPath string) string {
 	return filepath.Clean(trimmed)
 }
 
-// HasInboundFirewallBlockRule reports whether Windows Firewall has an active, all-profile
-// inbound Block rule targeting binPath across local or GPO policy stores.
+var firewallProfileNames = []string{"DomainProfile", "StandardProfile", "PublicProfile"}
+
+func isWindowsFirewallActive() bool {
+	// Ensure MpsSvc (Windows Defender Firewall) is running.
+	m, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = windows.CloseServiceHandle(m) }()
+	svcName, err := windows.UTF16PtrFromString("MpsSvc")
+	if err != nil {
+		return false
+	}
+	s, err := windows.OpenService(m, svcName, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return false
+	}
+	var status windows.SERVICE_STATUS
+	qErr := windows.QueryServiceStatus(s, &status)
+	_ = windows.CloseServiceHandle(s)
+	if qErr != nil || status.CurrentState != windows.SERVICE_RUNNING {
+		return false
+	}
+
+	for _, prof := range firewallProfileNames {
+		enabled := false
+		for _, base := range []string{
+			`SOFTWARE\Policies\Microsoft\WindowsFirewall\` + prof,
+			`SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\` + prof,
+		} {
+			k, kErr := registry.OpenKey(registry.LOCAL_MACHINE, base, registry.QUERY_VALUE)
+			if kErr != nil {
+				continue
+			}
+			val, _, vErr := k.GetIntegerValue("EnableFirewall")
+			_ = k.Close()
+			if vErr == nil {
+				enabled = (val == 1)
+				break // GPO takes precedence over local store when present
+			}
+		}
+		if !enabled {
+			return false
+		}
+	}
+	return true
+}
+
+// HasInboundFirewallBlockRule reports whether Windows Firewall is running/enabled across all profiles
+// and has an active, all-profile inbound Block rule targeting binPath across local or GPO policy stores.
 func HasInboundFirewallBlockRule(binPath string) bool {
+	if !isWindowsFirewallActive() {
+		return false
+	}
 	resolved := resolveWinAppPath(binPath)
 	if normalizeWinAppPath(resolved) == "" {
 		return false
@@ -590,11 +665,10 @@ func CheckRogueListenersForSession(expectedPort int, sessionActive bool, tailRem
 		if int(port) != expectedPort {
 			continue
 		}
-		// 127.0.0.1 in network byte order (little-endian uint32 = 0x0100007F).
-		if row.LocalAddr == 0x0100007F {
-			continue
-		}
 		if !sessionActive {
+			if row.LocalAddr == 0x0100007F {
+				return true, fmt.Sprintf("TCP port %d bound to loopback without an active session; terminated", expectedPort), nil
+			}
 			return true, fmt.Sprintf("TCP port %d bound to non-loopback interface without an active session; terminated", expectedPort), nil
 		}
 		if trPIDs == nil {
@@ -604,12 +678,16 @@ func CheckRogueListenersForSession(expectedPort int, sessionActive bool, tailRem
 			}
 		}
 		if _, ownedByTR := trPIDs[row.OwningPid]; !ownedByTR {
-			return true, fmt.Sprintf("TCP port %d bound to non-loopback interface by unexpected PID %d; terminated", expectedPort, row.OwningPid), nil
+			return true, fmt.Sprintf("TCP port %d bound by unexpected PID %d; terminated", expectedPort, row.OwningPid), nil
 		}
 		if tailRemoteBinPath != "" {
 			if img, qErr := queryProcessImagePath(row.OwningPid); qErr != nil || !strings.EqualFold(filepath.Clean(img), filepath.Clean(tailRemoteBinPath)) {
-				return true, fmt.Sprintf("TCP port %d bound to non-loopback interface by unverified image for PID %d; terminated", expectedPort, row.OwningPid), nil
+				return true, fmt.Sprintf("TCP port %d bound by unverified image for PID %d; terminated", expectedPort, row.OwningPid), nil
 			}
+		}
+		// 127.0.0.1 in network byte order (little-endian uint32 = 0x0100007F).
+		if row.LocalAddr == 0x0100007F {
+			continue
 		}
 		if !fwBlockChecked {
 			fwBlockChecked = true
@@ -645,18 +723,38 @@ func CheckRogueListenersForSession(expectedPort int, sessionActive bool, tailRem
 					continue
 				}
 				port := uint16(row.LocalPort>>8) | uint16(row.LocalPort<<8)
-				if int(port) != expectedPort || row.LocalAddr == loopback6 {
+				if int(port) != expectedPort {
 					continue
 				}
 				if !sessionActive {
-					return true, fmt.Sprintf("TCPv6 port %d bound to non-loopback interface without an active session; terminated", expectedPort), nil
+					return true, fmt.Sprintf("TCPv6 port %d bound without an active session; terminated", expectedPort), nil
+				}
+				if trPIDs == nil {
+					trPIDs = make(map[uint32]struct{})
+					for _, pid := range findProcessIDsByName("tailremote.exe") {
+						trPIDs[pid] = struct{}{}
+					}
+				}
+				if _, ownedByTR := trPIDs[row.OwningPid]; !ownedByTR {
+					return true, fmt.Sprintf("TCPv6 port %d bound by unexpected PID %d; terminated", expectedPort, row.OwningPid), nil
 				}
 				if img, qErr := queryProcessImagePath(row.OwningPid); qErr != nil || (tailRemoteBinPath != "" && !strings.EqualFold(filepath.Clean(img), filepath.Clean(tailRemoteBinPath))) {
-					return true, fmt.Sprintf("TCPv6 port %d bound to non-loopback interface by unexpected PID %d; terminated", expectedPort, row.OwningPid), nil
+					return true, fmt.Sprintf("TCPv6 port %d bound by unexpected PID %d; terminated", expectedPort, row.OwningPid), nil
+				}
+				if row.LocalAddr == loopback6 {
+					continue
 				}
 				if !fwBlockChecked {
 					fwBlockChecked = true
 					fwBlockOK = HasInboundFirewallBlockRule(tailRemoteBinPath)
+					if !fwBlockOK {
+						if repairErr := EnsureInboundFirewallBlockRule(tailRemoteBinPath); repairErr == nil && HasInboundFirewallBlockRule(tailRemoteBinPath) {
+							fwBlockOK = true
+							slog.Warn("re-enforced TailRemote inbound firewall block rule after IPv6 listener check", "bin_path", tailRemoteBinPath)
+						} else if repairErr != nil {
+							slog.Warn("failed re-enforcing TailRemote inbound firewall block rule", "bin_path", tailRemoteBinPath, "error", repairErr)
+						}
+					}
 				}
 				if !fwBlockOK {
 					return true, fmt.Sprintf("TCPv6 port %d bound to non-loopback interface without inbound firewall block rule; terminated", expectedPort), nil

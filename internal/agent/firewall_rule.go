@@ -51,6 +51,17 @@ func matchesInboundBlockRule(ruleValue, targetApp string) bool {
 			if strings.ToLower(val) != "any" {
 				return false
 			}
+		case "name", "desc", "embedctxt", "platform", "platform2", "rtprofile":
+			// Descriptive/non-restrictive rule metadata keys allowed.
+		case "svc", "if", "luid", "ruid", "lauth", "rauth", "security", "apppkgid", "ra42", "la42":
+			// Any scoping qualifier weakens an unconditional all-traffic inbound Block rule.
+			return false
+		default:
+			if strings.HasPrefix(key, "v") && len(key) >= 4 {
+				// Version header token (v2.33) has no '=' and is skipped above; reject unknown key=value qualifiers.
+				return false
+			}
+			return false
 		}
 	}
 

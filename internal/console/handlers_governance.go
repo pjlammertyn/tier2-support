@@ -326,6 +326,27 @@ func (s *Server) handleRevokeUserSession(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 }
 
+func (s *Server) handleEnrollUserTOTP(w http.ResponseWriter, r *http.Request) {
+	id, _ := IdentityFromContext(r.Context())
+	if s.ad == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "ERR_AD_UNAVAILABLE", "TOTP enrollment manager unavailable")
+		return
+	}
+	username := r.PathValue("username")
+	uri, err := s.ad.AdminEnrollTOTP(r.Context(), username)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed provisioning TOTP enrollment")
+		return
+	}
+	_, _ = s.store.AppendAudit(r.Context(), id.Subject, id.Role, "USER_TOTP_ENROLLMENT_CREATED", "", "", map[string]string{
+		"target_username": strings.ToLower(strings.TrimSpace(username)),
+	})
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"username":       strings.ToLower(strings.TrimSpace(username)),
+		"enrollment_uri": uri,
+	})
+}
+
 func (s *Server) handleResetUserTOTP(w http.ResponseWriter, r *http.Request) {
 	id, _ := IdentityFromContext(r.Context())
 	username := r.PathValue("username")
@@ -426,6 +447,12 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, _ *http.Request) {
 		checks = append(checks, DiagnosticCheck{Name: "UDP 3478 Media Relay", Status: "ok", Detail: fmt.Sprintf("Listening on %s (public %s:3478)", s.cfg.Server.ListenUDP, s.cfg.Server.PublicUDPIP)})
 	} else {
 		checks = append(checks, DiagnosticCheck{Name: "UDP 3478 Media Relay", Status: "warn", Detail: "server.public_udp_ip is empty; WebRTC relay candidates cannot be rewritten"})
+	}
+	vh := strings.TrimSpace(s.cfg.Server.ViewerPublicHost)
+	if vh != "" && normalizeHost(vh) != normalizeHost(s.cfg.Server.PublicHost) {
+		checks = append(checks, DiagnosticCheck{Name: "Viewer Origin Isolation", Status: "ok", Detail: fmt.Sprintf("Viewer isolated on dedicated host %s", vh)})
+	} else {
+		checks = append(checks, DiagnosticCheck{Name: "Viewer Origin Isolation", Status: "warn", Detail: "server.viewer_public_host is not set to a separate host; viewer shares the Console origin"})
 	}
 	if backupFile != "" && backupKeySet {
 		checks = append(checks, DiagnosticCheck{Name: "Encrypted Backups", Status: "ok", Detail: fmt.Sprintf("Latest encrypted backup %s (%d bytes)", backupFile, backupBytes)})

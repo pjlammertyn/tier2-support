@@ -55,6 +55,13 @@ func TestPAMManualModeEndToEndTerminalFilesAndCacheLifecycle(t *testing.T) {
 	handler := srv.Handler()
 	m := seedOnlineApprovedMachine(t, store, hub, "PAM-MANUAL-PC")
 	adminCookie := issueCookieForTest(t, srv, "adm1", RoleAdmin)
+	if _, err := store.db.ExecContext(t.Context(), `
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, reason, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'adm1', 'Admin 1', 'oidc', 'INC-2001', 'PAM manual test session', 'attended', 'granted', 'active', 1, 'tok-pam1', 'hmac', ?, ?)`,
+		protocol.NewUUID(), m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+	); err != nil {
+		t.Fatalf("seed active session for adm1: %v", err)
+	}
 
 	// Enable elevated terminal + file transfer policy.
 	polRec := doJSONReq(t, handler, http.MethodPut, "/api/policies", adminCookie, Policy{
@@ -404,7 +411,14 @@ func TestPAMOpenBaoRetryAndRotationOnFileAndTerminal(t *testing.T) {
 		_ = protocol.WriteFrame(stream, protocol.Envelope{Type: "FILE_RESP", Timestamp: time.Now().UTC(), Payload: p})
 	})
 
-	// Enable elevated terminal + file transfer so OpenBao PAM path is allowed without an interactive session.
+	// Enable elevated terminal + file transfer and seed an active consented session owned by adm1.
+	if _, err := store.db.ExecContext(t.Context(), `
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, reason, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'adm1', 'Admin 1', 'oidc', 'INC-2002', 'OpenBao retry test session', 'attended', 'granted', 'active', 1, 'tok-pam2', 'hmac', ?, ?)`,
+		protocol.NewUUID(), m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+	); err != nil {
+		t.Fatalf("seed active session for adm1: %v", err)
+	}
 	polRec := doJSONReq(t, handler, http.MethodPut, "/api/policies", adminCookie, Policy{
 		ID:                    "global",
 		ConsentTimeoutSeconds: 45,

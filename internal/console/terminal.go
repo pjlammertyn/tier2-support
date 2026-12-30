@@ -376,6 +376,13 @@ func (s *Server) handleStartTerminal(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "ERR_TERMINAL_DISABLED", "managed terminal access is disabled by policy")
 		return
 	}
+	if _, hasActive, err := s.activeSupportSessionForMachine(r.Context(), m.ID, id.Subject); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed checking active support session")
+		return
+	} else if !hasActive {
+		writeJSONError(w, http.StatusConflict, protocol.ErrCodeActiveSupportSessionRequired, "an active consented support session owned by you is required for terminal access")
+		return
+	}
 	var justOK bool
 	req.TicketRef, req.Reason, justOK = s.resolveOperationJustification(w, r, pol, m.ID, req.TicketRef, req.Reason, "either ticket_ref or reason is required")
 	if !justOK {

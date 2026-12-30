@@ -119,13 +119,26 @@ func TestADLoginWithTOTPStepUp(t *testing.T) {
 		},
 	}
 
-	// Step 1: initial password login prompts TOTP enrollment.
+	// Step 1: initial password login with AllowSelfEnrollTOTP=false fails closed (403 ERR_TOTP_ENROLLMENT_REQUIRED).
 	body1, _ := json.Marshal(adLoginRequest{Username: "bob", Password: "secret"})
 	req1 := httptest.NewRequest(http.MethodPost, "/auth/ad/login", bytes.NewReader(body1))
 	rec1 := httptest.NewRecorder()
 	ad.HandleLogin(rec1, req1)
-	if rec1.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 enrollment challenge, got %d: %s", rec1.Code, rec1.Body.String())
+	if rec1.Code != http.StatusForbidden || !strings.Contains(rec1.Body.String(), "ERR_TOTP_ENROLLMENT_REQUIRED") {
+		t.Fatalf("expected 403 ERR_TOTP_ENROLLMENT_REQUIRED, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// Step 1b: admin-approved TOTP enrollment provisions encrypted secret.
+	if _, err := ad.AdminEnrollTOTP(t.Context(), "bob"); err != nil {
+		t.Fatalf("AdminEnrollTOTP: %v", err)
+	}
+
+	// Step 1c: login now returns 401 enrollment challenge prompting confirmation code.
+	req1c := httptest.NewRequest(http.MethodPost, "/auth/ad/login", bytes.NewReader(body1))
+	rec1c := httptest.NewRecorder()
+	ad.HandleLogin(rec1c, req1c)
+	if rec1c.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 enrollment challenge after AdminEnrollTOTP, got %d: %s", rec1c.Code, rec1c.Body.String())
 	}
 
 	var storedSecret string
@@ -162,6 +175,11 @@ func TestADLoginWithTOTPStepUp(t *testing.T) {
 	ad.HandleLogin(rec3, req3)
 	if rec3.Code != http.StatusUnauthorized {
 		t.Fatalf("expected replayed TOTP code rejected with 401, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+
+	// Step 4: OIDC admin without a TOTP record fails closed on verifyStepUpTOTP when RequireMFA is enabled.
+	if status, errCode, _, ok := ad.verifyStepUpTOTP(t.Context(), &Identity{Subject: "oidc-admin-no-totp", Role: RoleAdmin, Provider: "oidc"}, "123456"); ok || status != http.StatusForbidden {
+		t.Fatalf("expected OIDC admin without TOTP to fail closed (403), got ok=%v status=%d code=%s", ok, status, errCode)
 	}
 }
 

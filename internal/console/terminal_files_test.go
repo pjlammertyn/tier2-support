@@ -171,6 +171,39 @@ func TestTerminalStartPolicyAndStepUpTOTPGating(t *testing.T) {
 		t.Fatalf("PUT policy failed: %d %s", rec.Code, rec.Body.String())
 	}
 
+	// Negative check: technician & admin cannot start terminal without an active caller-owned support session.
+	noSessTech := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/terminal/start", techCookie, map[string]string{
+		"privilege":  "user",
+		"shell":      "powershell",
+		"ticket_ref": "INC-100",
+	})
+	if noSessTech.Code != http.StatusConflict || !strings.Contains(noSessTech.Body.String(), "ERR_ACTIVE_SESSION_REQUIRED") {
+		t.Fatalf("expected 409 ERR_ACTIVE_SESSION_REQUIRED for tech without active session, got %d: %s", noSessTech.Code, noSessTech.Body.String())
+	}
+	noSessAdmin := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/terminal/start", adminCookie, map[string]string{
+		"privilege":  "elevated",
+		"shell":      "powershell",
+		"ticket_ref": "INC-100",
+	})
+	if noSessAdmin.Code != http.StatusConflict || !strings.Contains(noSessAdmin.Body.String(), "ERR_ACTIVE_SESSION_REQUIRED") {
+		t.Fatalf("expected 409 ERR_ACTIVE_SESSION_REQUIRED for admin without active session, got %d: %s", noSessAdmin.Code, noSessAdmin.Body.String())
+	}
+	noSessAdminFiles := doJSONReq(t, handler, http.MethodGet, "/api/machines/"+m.ID+"/files?ticket_ref=INC-100", adminCookie, nil)
+	if noSessAdminFiles.Code != http.StatusConflict || !strings.Contains(noSessAdminFiles.Body.String(), "ERR_ACTIVE_SESSION_REQUIRED") {
+		t.Fatalf("expected 409 ERR_ACTIVE_SESSION_REQUIRED for admin files without active session, got %d: %s", noSessAdminFiles.Code, noSessAdminFiles.Body.String())
+	}
+
+	// Seed active consented sessions for tech1 and adm1.
+	for _, techID := range []string{"tech1", "adm1"} {
+		if _, err := store.db.ExecContext(t.Context(), `
+			INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, reason, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+			VALUES (?, ?, ?, ?, 'oidc', 'INC-100', 'Consented session', 'attended', 'granted', 'active', 1, 'tok', 'hmac', ?, ?)`,
+			protocol.NewUUID(), m.ID, techID, techID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+		); err != nil {
+			t.Fatalf("seed active session for %s: %v", techID, err)
+		}
+	}
+
 	// Ticket regex enforced.
 	rec = doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/terminal/start", techCookie, map[string]string{
 		"privilege":  "user",
@@ -240,6 +273,13 @@ func TestTerminalWebSocketEndToEndWithAuditLogging(t *testing.T) {
 	handler := srv.Handler()
 	m := seedOnlineApprovedMachine(t, store, hub, "TERM-E2E")
 	adminCookie := issueCookieForTest(t, srv, "adm1", RoleAdmin)
+	if _, err := store.db.ExecContext(t.Context(), `
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, reason, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'adm1', 'Admin 1', 'oidc', 'INC-501', 'service check', 'attended', 'granted', 'active', 1, 'tok', 'hmac', ?, ?)`,
+		protocol.NewUUID(), m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+	); err != nil {
+		t.Fatalf("seed active session: %v", err)
+	}
 
 	attachMockAgentYamux(t, hub, m.ID, func(stream net.Conn) {
 		defer func() { _ = stream.Close() }()
@@ -661,13 +701,13 @@ func TestUploadProgressEventsAndActiveSessionJustificationInheritance(t *testing
 		}
 	})
 
-	// 1. Without an active session, empty ticket_ref and reason are rejected across terminal & files.
+	// 1. Without an active session, terminal and file operations are rejected with 409 ERR_ACTIVE_SESSION_REQUIRED.
 	noJustTerm := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/terminal/start", techCookie, map[string]any{
 		"privilege": "user",
 		"shell":     "powershell",
 	})
-	if noJustTerm.Code != http.StatusBadRequest || !strings.Contains(noJustTerm.Body.String(), "ERR_MISSING_TICKET_OR_REASON") {
-		t.Fatalf("expected 400 ERR_MISSING_TICKET_OR_REASON for terminal without session, got %d: %s", noJustTerm.Code, noJustTerm.Body.String())
+	if noJustTerm.Code != http.StatusConflict || !strings.Contains(noJustTerm.Body.String(), "ERR_ACTIVE_SESSION_REQUIRED") {
+		t.Fatalf("expected 409 ERR_ACTIVE_SESSION_REQUIRED for terminal without session, got %d: %s", noJustTerm.Code, noJustTerm.Body.String())
 	}
 
 	noJustMkdir := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/files/mkdir", techCookie, map[string]any{
@@ -815,7 +855,14 @@ func TestTerminalWSAuthAndDisconnectReleasesPAMLease(t *testing.T) {
 		t.Fatalf("expected 403 for auditor starting terminal, got %d: %s", audRec.Code, audRec.Body.String())
 	}
 
-	// 2. tech1 creates a terminal session; attach a tracked PAM lease.
+	// 2. Seed an active consented session for tech1 and create a terminal session; attach a tracked PAM lease.
+	if _, err := store.db.ExecContext(t.Context(), `
+		INSERT INTO sessions (id, machine_id, technician_id, technician_name, auth_provider, ticket_ref, reason, session_mode, consent_status, status, viewer_connected, ephemeral_token, relay_hmac_key, started_at, expires_at)
+		VALUES (?, ?, 'tech1', 'Tech 1', 'oidc', 'INC-701', 'Consented session', 'attended', 'granted', 'active', 1, 'tok', 'hmac', ?, ?)`,
+		protocol.NewUUID(), m.ID, time.Now().UTC(), time.Now().UTC().Add(30*time.Minute),
+	); err != nil {
+		t.Fatalf("seed active session for tech1: %v", err)
+	}
 	startRec := doJSONReq(t, handler, http.MethodPost, "/api/machines/"+m.ID+"/terminal/start", tech1CookieA, map[string]string{
 		"privilege":  "user",
 		"shell":      "powershell",

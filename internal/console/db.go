@@ -336,7 +336,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			max_session_minutes INTEGER NOT NULL DEFAULT 60,
 			allow_unattended_system_fallback INTEGER NOT NULL DEFAULT 1,
 			require_ticket_regex TEXT NOT NULL DEFAULT '',
-			require_enrollment_approval INTEGER NOT NULL DEFAULT 0,
+			require_enrollment_approval INTEGER NOT NULL DEFAULT 1,
 			updated_by TEXT NOT NULL DEFAULT '',
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 		);`,

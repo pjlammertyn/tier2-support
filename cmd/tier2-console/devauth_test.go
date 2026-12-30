@@ -23,6 +23,9 @@ func TestDevAuthDisabledInProdBuild(t *testing.T) {
 	if devAuthCompiledIn() {
 		t.Skip("built with -tags devauth")
 	}
+	if !requirePersistentSessionSecret() {
+		t.Fatal("expected production build to require persistent session secret")
+	}
 	if err := configureDevAuth(context.Background(), nil, nil, nil, nil, "127.0.0.1:8443", config.DevBypassConfig{Enabled: false}, nil, registerDevAuthFlagsTest()); err != nil {
 		t.Fatalf("expected disabled dev_bypass to succeed: %v", err)
 	}

@@ -31,8 +31,8 @@ var (
 
 const (
 	winStaReadWriteDAC uint32 = 0x00060000 // READ_CONTROL | WRITE_DAC
-	winStaAllAccess    uint32 = 0x000F037F // WINSTA_ALL_ACCESS
-	desktopAllAccess   uint32 = 0x000F01FF // DESKTOP_ALL_ACCESS
+	winStaGUIRights    uint32 = 0x0002037F // WINSTA_ALL_ACCESS without DELETE, WRITE_DAC, WRITE_OWNER
+	desktopGUIRights   uint32 = 0x000201FF // DESKTOP_ALL_ACCESS without DELETE, WRITE_DAC, WRITE_OWNER
 	seGroupLogonID     uint32 = 0xC0000000 // SE_GROUP_LOGON_ID
 )
 
@@ -46,11 +46,14 @@ func (e *elevatedAppLaunchError) Error() string {
 }
 
 type managedElevatedApp struct {
-	info   protocol.ElevatedAppInfo
-	hJob   windows.Handle
-	hProc  windows.Handle
-	cancel context.CancelFunc
-	once   sync.Once
+	info     protocol.ElevatedAppInfo
+	logonSID string
+	handleMu sync.Mutex
+	hJob     windows.Handle
+	hProc    windows.Handle
+	cancel   context.CancelFunc
+	once     sync.Once
+	relOnce  sync.Once
 }
 
 func collectProcessTreePIDs(rootPID uint32) []uint32 {
@@ -118,18 +121,45 @@ func (m *managedElevatedApp) Close() {
 		if m.cancel != nil {
 			m.cancel()
 		}
+		m.handleMu.Lock()
+		hJob := m.hJob
+		hProc := m.hProc
+		m.handleMu.Unlock()
 		rootPID := uint32(m.info.PID)
 		prePIDs := collectProcessTreePIDs(rootPID)
-		if m.hJob != 0 {
-			_, _, _ = procTerminateJobObject.Call(uintptr(m.hJob), 1)
-			_ = windows.CloseHandle(m.hJob)
-			m.hJob = 0
+		if hJob != 0 {
+			_, _, _ = procTerminateJobObject.Call(uintptr(hJob), 1)
+		}
+		if hProc != 0 {
+			_ = windows.TerminateProcess(hProc, 1)
 		}
 		terminatePIDs(prePIDs)
 		terminatePIDs(collectProcessTreePIDs(rootPID))
-		if m.hProc != 0 {
-			_ = windows.CloseHandle(m.hProc)
-			m.hProc = 0
+		if m.logonSID != "" {
+			if selfExe, eErr := os.Executable(); eErr == nil {
+				_, _, _ = RunInConsoleSessionAsSystem(selfExe, []string{"--revoke-desktop-sid", m.logonSID})
+			}
+		}
+	})
+}
+
+func (m *managedElevatedApp) Release() {
+	if m == nil {
+		return
+	}
+	m.Close()
+	m.relOnce.Do(func() {
+		m.handleMu.Lock()
+		hJob := m.hJob
+		hProc := m.hProc
+		m.hJob = 0
+		m.hProc = 0
+		m.handleMu.Unlock()
+		if hJob != 0 {
+			_ = windows.CloseHandle(hJob)
+		}
+		if hProc != 0 {
+			_ = windows.CloseHandle(hProc)
 		}
 	})
 }
@@ -142,29 +172,21 @@ func validateElevatedAppExecutable(exe string) (string, error) {
 			msg:  "executable path is required",
 		}
 	}
-	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, `//`) {
+	if err := validateAgentLocalPath(trimmed); err != nil {
 		return "", &elevatedAppLaunchError{
 			code: protocol.ErrCodeInvalidExecutable,
-			msg:  "UNC network executable paths are prohibited",
-		}
-	}
-	if len(trimmed) < 3 || !isASCIIAlpha(trimmed[0]) || trimmed[1] != ':' || (trimmed[2] != '\\' && trimmed[2] != '/') {
-		return "", &elevatedAppLaunchError{
-			code: protocol.ErrCodeInvalidExecutable,
-			msg:  "executable must be an absolute Windows drive path (e.g. C:\\Windows\\System32\\mmc.exe)",
+			msg:  err.Error(),
 		}
 	}
 	normSlash := strings.ReplaceAll(trimmed, "/", `\`)
-	for _, seg := range strings.Split(normSlash, `\`) {
-		if seg == ".." {
-			return "", &elevatedAppLaunchError{
-				code: protocol.ErrCodeInvalidExecutable,
-				msg:  "executable path must not contain '..' traversal segments",
-			}
+	cleaned := filepath.Clean(normSlash)
+	if err := validateNoReparsePoints(cleaned); err != nil {
+		return "", &elevatedAppLaunchError{
+			code: protocol.ErrCodeInvalidExecutable,
+			msg:  err.Error(),
 		}
 	}
-	cleaned := filepath.Clean(normSlash)
-	info, err := os.Stat(cleaned)
+	info, err := os.Lstat(cleaned)
 	if err != nil {
 		return "", &elevatedAppLaunchError{
 			code: protocol.ErrCodeInvalidExecutable,
@@ -180,22 +202,45 @@ func validateElevatedAppExecutable(exe string) (string, error) {
 	return cleaned, nil
 }
 
-func isASCIIAlpha(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-}
-
-func extractTokenLogonOrUserSID(tok windows.Token) (string, error) {
-	if groups, err := tok.GetTokenGroups(); err == nil && groups != nil {
-		for _, g := range groups.AllGroups() {
-			if (g.Attributes&seGroupLogonID) == seGroupLogonID && g.Sid != nil {
-				return g.Sid.String(), nil
-			}
+func validateElevatedAppWorkingDir(wd string) (string, error) {
+	trimmed := strings.TrimSpace(wd)
+	if trimmed == "" {
+		return "", nil
+	}
+	if err := validateAgentLocalPath(trimmed); err != nil {
+		return "", &elevatedAppLaunchError{
+			code: protocol.ErrCodeInvalidExecutable,
+			msg:  fmt.Sprintf("invalid working directory: %v", err),
 		}
 	}
-	if usr, err := tok.GetTokenUser(); err == nil && usr != nil && usr.User.Sid != nil {
-		return usr.User.Sid.String(), nil
+	cleaned := filepath.Clean(strings.ReplaceAll(trimmed, "/", `\`))
+	if err := validateNoReparsePoints(cleaned); err != nil {
+		return "", &elevatedAppLaunchError{
+			code: protocol.ErrCodeInvalidExecutable,
+			msg:  fmt.Sprintf("invalid working directory: %v", err),
+		}
 	}
-	return "", fmt.Errorf("unable to extract token logon or user SID")
+	info, err := os.Lstat(cleaned)
+	if err != nil || !info.IsDir() {
+		return "", &elevatedAppLaunchError{
+			code: protocol.ErrCodeInvalidExecutable,
+			msg:  "working directory does not exist or is not a directory",
+		}
+	}
+	return cleaned, nil
+}
+
+func extractTokenLogonSID(tok windows.Token) (string, error) {
+	groups, err := tok.GetTokenGroups()
+	if err != nil || groups == nil {
+		return "", fmt.Errorf("unable to query token groups for logon SID: %v", err)
+	}
+	for _, g := range groups.AllGroups() {
+		if (g.Attributes&seGroupLogonID) == seGroupLogonID && g.Sid != nil {
+			return g.Sid.String(), nil
+		}
+	}
+	return "", fmt.Errorf("token has no SE_GROUP_LOGON_ID SID")
 }
 
 // RunGrantDesktopSID executes the --grant-desktop-sid <SID> helper inside the active console session.
@@ -210,12 +255,33 @@ func RunGrantDesktopSID(args []string) int {
 	return 0
 }
 
-// GrantDesktopAccessToSID adds explicit WinSta0 and Default desktop DACL ACEs for sidStr so a
-// secondary PAM logon token can render GUI windows inside the active console user's session.
+// RunRevokeDesktopSID executes the --revoke-desktop-sid <SID> helper inside the active console session.
+func RunRevokeDesktopSID(args []string) int {
+	if len(args) < 1 {
+		return 2
+	}
+	if err := RevokeDesktopAccessForSID(args[0]); err != nil {
+		slog.Warn("revoke-desktop-sid failed", "sid", args[0], "error", err)
+		return 1
+	}
+	return 0
+}
+
+// GrantDesktopAccessToSID adds minimal GUI WinSta0 and Default desktop DACL ACEs for a logon SID
+// so a secondary PAM logon token can render GUI windows inside the active console user's session.
 func GrantDesktopAccessToSID(sidStr string) error {
+	return updateDesktopSIDAccess(sidStr, windows.GRANT_ACCESS)
+}
+
+// RevokeDesktopAccessForSID removes previously granted WinSta0 and Default desktop DACL ACEs for a logon SID.
+func RevokeDesktopAccessForSID(sidStr string) error {
+	return updateDesktopSIDAccess(sidStr, windows.REVOKE_ACCESS)
+}
+
+func updateDesktopSIDAccess(sidStr string, mode windows.ACCESS_MODE) error {
 	sidStr = strings.TrimSpace(sidStr)
-	if !strings.HasPrefix(sidStr, "S-1-") {
-		return fmt.Errorf("invalid SID %q", sidStr)
+	if !strings.HasPrefix(sidStr, "S-1-5-5-") {
+		return fmt.Errorf("refusing desktop ACL update for non-logon SID %q", sidStr)
 	}
 	sid, err := windows.StringToSid(sidStr)
 	if err != nil {
@@ -236,10 +302,10 @@ func GrantDesktopAccessToSID(sidStr string) error {
 	}
 	defer func() { _, _, _ = procCloseWindowStation.Call(hWinSta) }()
 
-	if err := addWindowObjectACE(windows.Handle(hWinSta), sid, []windows.EXPLICIT_ACCESS{
+	winstaEntries := []windows.EXPLICIT_ACCESS{
 		{
-			AccessPermissions: windows.ACCESS_MASK(winStaAllAccess),
-			AccessMode:        windows.GRANT_ACCESS,
+			AccessPermissions: windows.ACCESS_MASK(winStaGUIRights),
+			AccessMode:        mode,
 			Inheritance:       windows.NO_INHERITANCE,
 			Trustee: windows.TRUSTEE{
 				TrusteeForm:  windows.TRUSTEE_IS_SID,
@@ -248,8 +314,8 @@ func GrantDesktopAccessToSID(sidStr string) error {
 			},
 		},
 		{
-			AccessPermissions: windows.ACCESS_MASK(windows.GENERIC_ALL),
-			AccessMode:        windows.GRANT_ACCESS,
+			AccessPermissions: windows.ACCESS_MASK(desktopGUIRights),
+			AccessMode:        mode,
 			Inheritance:       windows.CONTAINER_INHERIT_ACE | windows.OBJECT_INHERIT_ACE | windows.INHERIT_ONLY_ACE,
 			Trustee: windows.TRUSTEE{
 				TrusteeForm:  windows.TRUSTEE_IS_SID,
@@ -257,7 +323,8 @@ func GrantDesktopAccessToSID(sidStr string) error {
 				TrusteeValue: windows.TrusteeValueFromSID(sid),
 			},
 		},
-	}); err != nil {
+	}
+	if err := addWindowObjectACE(windows.Handle(hWinSta), sid, winstaEntries); err != nil {
 		return fmt.Errorf("updating WinSta0 DACL: %w", err)
 	}
 
@@ -278,8 +345,8 @@ func GrantDesktopAccessToSID(sidStr string) error {
 
 	if err := addWindowObjectACE(windows.Handle(hDesk), sid, []windows.EXPLICIT_ACCESS{
 		{
-			AccessPermissions: windows.ACCESS_MASK(desktopAllAccess),
-			AccessMode:        windows.GRANT_ACCESS,
+			AccessPermissions: windows.ACCESS_MASK(desktopGUIRights),
+			AccessMode:        mode,
 			Inheritance:       windows.NO_INHERITANCE,
 			Trustee: windows.TRUSTEE{
 				TrusteeForm:  windows.TRUSTEE_IS_SID,
@@ -391,21 +458,48 @@ func spawnElevatedGUIApp(req protocol.ElevatedAppRequest) (*managedElevatedApp, 
 			msg:  "explicit PAM administrator credentials are required to launch elevated GUI applications",
 		}
 	}
+	cleanWD, err := validateElevatedAppWorkingDir(req.WorkingDir)
+	if err != nil {
+		if req.Credentials != nil {
+			req.Credentials.Password = ""
+		}
+		return nil, err
+	}
+
 	primaryToken, displayUser, err := logonElevatedPrimaryToken(req.Credentials)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = primaryToken.Close() }()
 
-	if req.Credentials != nil {
-		if sidStr, sErr := extractTokenLogonOrUserSID(primaryToken); sErr == nil && sidStr != "" {
-			if selfExe, eErr := os.Executable(); eErr == nil {
-				if _, stderr, gErr := RunInConsoleSessionAsSystem(selfExe, []string{"--grant-desktop-sid", sidStr}); gErr != nil {
-					slog.Warn("desktop DACL grant helper failed (continuing launch)", "sid", sidStr, "stderr", strings.TrimSpace(stderr), "error", gErr)
-				}
-			}
+	logonSID, sErr := extractTokenLogonSID(primaryToken)
+	if sErr != nil {
+		return nil, &elevatedAppLaunchError{
+			code: "ERR_APP_LAUNCH",
+			msg:  fmt.Sprintf("failed extracting PAM logon SID: %v", sErr),
 		}
 	}
+	if selfExe, eErr := os.Executable(); eErr == nil {
+		if _, stderr, gErr := RunInConsoleSessionAsSystem(selfExe, []string{"--grant-desktop-sid", logonSID}); gErr != nil {
+			return nil, &elevatedAppLaunchError{
+				code: "ERR_APP_LAUNCH",
+				msg:  fmt.Sprintf("desktop DACL grant failed (%s): %v", strings.TrimSpace(stderr), gErr),
+			}
+		}
+	} else {
+		return nil, &elevatedAppLaunchError{
+			code: "ERR_APP_LAUNCH",
+			msg:  fmt.Sprintf("resolving agent executable: %v", eErr),
+		}
+	}
+	revokeOnErr := true
+	defer func() {
+		if revokeOnErr {
+			if selfExe, eErr := os.Executable(); eErr == nil {
+				_, _, _ = RunInConsoleSessionAsSystem(selfExe, []string{"--revoke-desktop-sid", logonSID})
+			}
+		}
+	}()
 
 	var curSessionID uint32
 	if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &curSessionID); err != nil || curSessionID != sessionID {
@@ -431,11 +525,16 @@ func spawnElevatedGUIApp(req protocol.ElevatedAppRequest) (*managedElevatedApp, 
 	}
 
 	var envBlock unsafe.Pointer
-	flags := uint32(windows.CREATE_NEW_CONSOLE | windows.CREATE_SUSPENDED)
-	if rEnv, _, _ := procCreateEnvBlock.Call(uintptr(unsafe.Pointer(&envBlock)), uintptr(primaryToken), 0); rEnv != 0 {
-		flags |= windows.CREATE_UNICODE_ENVIRONMENT
-		defer func() { _, _, _ = procDestroyEnvBlock.Call(uintptr(envBlock)) }()
+	rEnv, _, envErr := procCreateEnvBlock.Call(uintptr(unsafe.Pointer(&envBlock)), uintptr(primaryToken), 0)
+	if rEnv == 0 || envBlock == nil {
+		_ = windows.CloseHandle(hJob)
+		return nil, &elevatedAppLaunchError{
+			code: "ERR_APP_LAUNCH",
+			msg:  fmt.Sprintf("CreateEnvironmentBlock: %v", envErr),
+		}
 	}
+	defer func() { _, _, _ = procDestroyEnvBlock.Call(uintptr(envBlock)) }()
+	flags := uint32(windows.CREATE_NEW_CONSOLE | windows.CREATE_SUSPENDED | windows.CREATE_UNICODE_ENVIRONMENT)
 
 	desktopPtr, err := windows.UTF16PtrFromString(`WinSta0\Default`)
 	if err != nil {
@@ -447,6 +546,11 @@ func spawnElevatedGUIApp(req protocol.ElevatedAppRequest) (*managedElevatedApp, 
 		Desktop: desktopPtr,
 	}
 
+	exePtr, err := windows.UTF16PtrFromString(exePath)
+	if err != nil {
+		_ = windows.CloseHandle(hJob)
+		return nil, err
+	}
 	cmdLine := buildWindowsCommandLine(exePath, req.Args)
 	cmdPtr, err := windows.UTF16PtrFromString(cmdLine)
 	if err != nil {
@@ -455,19 +559,19 @@ func spawnElevatedGUIApp(req protocol.ElevatedAppRequest) (*managedElevatedApp, 
 	}
 
 	var workDirPtr *uint16
-	if wd := strings.TrimSpace(req.WorkingDir); wd != "" {
-		cleanWD := filepath.Clean(wd)
-		if info, stErr := os.Stat(cleanWD); stErr == nil && info.IsDir() {
-			if p, pErr := windows.UTF16PtrFromString(cleanWD); pErr == nil {
-				workDirPtr = p
-			}
+	if cleanWD != "" {
+		p, pErr := windows.UTF16PtrFromString(cleanWD)
+		if pErr != nil {
+			_ = windows.CloseHandle(hJob)
+			return nil, pErr
 		}
+		workDirPtr = p
 	}
 
 	var pi windows.ProcessInformation
 	if err := windows.CreateProcessAsUser(
 		primaryToken,
-		nil,
+		exePtr,
 		cmdPtr,
 		nil,
 		nil,
@@ -486,7 +590,14 @@ func spawnElevatedGUIApp(req protocol.ElevatedAppRequest) (*managedElevatedApp, 
 	}
 	r1, _, assignErr := procAssignProcessToJobObject.Call(uintptr(hJob), uintptr(pi.Process))
 	if r1 == 0 {
-		slog.Warn("AssignProcessToJobObject failed for elevated app", "exe", exePath, "pid", pi.ProcessId, "error", assignErr)
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		_ = windows.CloseHandle(hJob)
+		return nil, &elevatedAppLaunchError{
+			code: "ERR_APP_LAUNCH",
+			msg:  fmt.Sprintf("AssignProcessToJobObject(%s): %v", exePath, assignErr),
+		}
 	}
 	if _, resumeErr := windows.ResumeThread(pi.Thread); resumeErr != nil {
 		_ = windows.CloseHandle(pi.Thread)
@@ -499,6 +610,7 @@ func spawnElevatedGUIApp(req protocol.ElevatedAppRequest) (*managedElevatedApp, 
 		}
 	}
 	_ = windows.CloseHandle(pi.Thread)
+	revokeOnErr = false
 
 	appID := strings.TrimSpace(req.AppID)
 	if appID == "" {
@@ -518,8 +630,9 @@ func spawnElevatedGUIApp(req protocol.ElevatedAppRequest) (*managedElevatedApp, 
 			StartedAt:  time.Now().UTC(),
 			ExpiresAt:  req.ExpiresAt,
 		},
-		hJob:  hJob,
-		hProc: pi.Process,
+		logonSID: logonSID,
+		hJob:     hJob,
+		hProc:    pi.Process,
 	}, nil
 }
 
@@ -584,6 +697,7 @@ func (a *Agent) handleElevatedAppStream(_ context.Context, stream net.Conn) {
 	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
 	env, err := protocol.ReadFrame(stream)
 	_ = stream.SetReadDeadline(time.Time{})
+	defer clear(env.Payload)
 	if err != nil {
 		writeElevatedAppResp(&stream, protocol.ElevatedAppResponse{
 			OK:    false,
@@ -594,7 +708,9 @@ func (a *Agent) handleElevatedAppStream(_ context.Context, stream net.Conn) {
 	}
 
 	var req protocol.ElevatedAppRequest
-	if err := env.DecodePayload(&req); err != nil {
+	err = env.DecodePayload(&req)
+	clear(env.Payload)
+	if err != nil {
 		writeElevatedAppResp(&stream, protocol.ElevatedAppResponse{
 			OK:    false,
 			Code:  "ERR_BAD_REQUEST",
@@ -602,6 +718,11 @@ func (a *Agent) handleElevatedAppStream(_ context.Context, stream net.Conn) {
 		})
 		return
 	}
+	defer func() {
+		if req.Credentials != nil {
+			req.Credentials.Password = ""
+		}
+	}()
 
 	switch req.Op {
 	case protocol.ElevatedAppOpList:
@@ -635,11 +756,10 @@ func (a *Agent) handleElevatedAppStream(_ context.Context, stream net.Conn) {
 		})
 
 	case protocol.ElevatedAppOpLaunch:
-		a.mu.Lock()
-		hasActiveSession := a.activeSession != nil
-		a.mu.Unlock()
+		hasActiveSession := a.hasActiveSession()
+		promptOpen := a.isUnattendedPromptOpen()
 		hasConnectedViewer := a.relay != nil && a.relay.HasActiveViewer()
-		if !hasActiveSession || !hasConnectedViewer {
+		if !hasActiveSession || promptOpen || !hasConnectedViewer {
 			if req.Credentials != nil {
 				req.Credentials.Password = ""
 			}
@@ -706,10 +826,13 @@ func (a *Agent) handleElevatedAppStream(_ context.Context, stream net.Conn) {
 
 		// Supervise process exit and hard TTL expiry in the background.
 		go func(m *managedElevatedApp, watchCtx context.Context) {
+			m.handleMu.Lock()
+			hProc := m.hProc
+			m.handleMu.Unlock()
 			procExited := make(chan struct{})
 			go func() {
-				if m.hProc != 0 {
-					_, _ = windows.WaitForSingleObject(m.hProc, windows.INFINITE)
+				if hProc != 0 {
+					_, _ = windows.WaitForSingleObject(hProc, windows.INFINITE)
 				}
 				close(procExited)
 			}()
@@ -719,6 +842,9 @@ func (a *Agent) handleElevatedAppStream(_ context.Context, stream net.Conn) {
 			}
 			a.unregisterElevatedApp(m.info.AppID)
 			m.Close()
+			<-procExited
+			m.Release()
+			a.recordSessionActivityEnd()
 		}(app, ctx)
 
 		infoCopy := app.info

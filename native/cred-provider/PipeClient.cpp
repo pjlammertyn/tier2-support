@@ -27,7 +27,25 @@ bool VerifyPipeServerIsLocalSystem(HANDLE hPipe) {
     return match;
 }
 
-bool ReadExact(HANDLE hPipe, void* dst, DWORD len) {
+bool WaitOverlappedOrStop(HANDLE ioEvent, HANDLE stopEvent, DWORD timeoutMs) {
+    if (stopEvent != nullptr) {
+        HANDLE handles[2] = {ioEvent, stopEvent};
+        DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, timeoutMs);
+        return waitRes == WAIT_OBJECT_0;
+    }
+    return WaitForSingleObject(ioEvent, timeoutMs) == WAIT_OBJECT_0;
+}
+
+void ScrubWString(std::wstring& s) {
+    if (s.capacity() > 0) {
+        s.resize(s.capacity());
+        SecureZeroMemory(&s[0], s.size() * sizeof(wchar_t));
+    }
+    s.clear();
+    s.shrink_to_fit();
+}
+
+bool ReadExact(HANDLE hPipe, void* dst, DWORD len, HANDLE stopEvent) {
     auto* ptr = static_cast<uint8_t*>(dst);
     DWORD total = 0;
     while (total < len) {
@@ -39,8 +57,7 @@ bool ReadExact(HANDLE hPipe, void* dst, DWORD len) {
         if (!ok) {
             DWORD err = GetLastError();
             if (err == ERROR_IO_PENDING) {
-                DWORD waitRes = WaitForSingleObject(ov.hEvent, kPipeIOTimeoutMs);
-                if (waitRes != WAIT_OBJECT_0) {
+                if (!WaitOverlappedOrStop(ov.hEvent, stopEvent, kPipeIOTimeoutMs)) {
                     CancelIoEx(hPipe, &ov);
                     DWORD ignored = 0;
                     GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
@@ -67,7 +84,7 @@ bool ReadExact(HANDLE hPipe, void* dst, DWORD len) {
     return true;
 }
 
-bool WriteExact(HANDLE hPipe, const void* src, DWORD len) {
+bool WriteExact(HANDLE hPipe, const void* src, DWORD len, HANDLE stopEvent) {
     auto* ptr = static_cast<const uint8_t*>(src);
     DWORD total = 0;
     while (total < len) {
@@ -79,8 +96,7 @@ bool WriteExact(HANDLE hPipe, const void* src, DWORD len) {
         if (!ok) {
             DWORD err = GetLastError();
             if (err == ERROR_IO_PENDING) {
-                DWORD waitRes = WaitForSingleObject(ov.hEvent, kPipeIOTimeoutMs);
-                if (waitRes != WAIT_OBJECT_0) {
+                if (!WaitOverlappedOrStop(ov.hEvent, stopEvent, kPipeIOTimeoutMs)) {
                     CancelIoEx(hPipe, &ov);
                     DWORD ignored = 0;
                     GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
@@ -105,29 +121,29 @@ bool WriteExact(HANDLE hPipe, const void* src, DWORD len) {
     return true;
 }
 
-bool ReadT2CPString(HANDLE hPipe, std::wstring& out) {
+bool ReadT2CPString(HANDLE hPipe, std::wstring& out, HANDLE stopEvent) {
     uint32_t charCount = 0;
-    if (!ReadExact(hPipe, &charCount, sizeof(charCount))) {
+    if (!ReadExact(hPipe, &charCount, sizeof(charCount), stopEvent)) {
         return false;
     }
     if (charCount > 1024) {
         return false;
     }
     if (charCount == 0) {
-        out.clear();
+        ScrubWString(out);
         return true;
     }
     out.resize(charCount);
-    if (!ReadExact(hPipe, &out[0], charCount * static_cast<DWORD>(sizeof(wchar_t)))) {
-        SecureZeroMemory(&out[0], out.size() * sizeof(wchar_t));
-        out.clear();
+    if (!ReadExact(hPipe, &out[0], charCount * static_cast<DWORD>(sizeof(wchar_t)), stopEvent)) {
+        ScrubWString(out);
         return false;
     }
     return true;
 }
 
 bool CallBroker(uint16_t op, DWORD sessionId, uint16_t& outStatus, uint32_t& outTTL,
-                std::wstring& outDomain, std::wstring& outUsername, std::wstring* outPassword) {
+                std::wstring& outDomain, std::wstring& outUsername, std::wstring* outPassword,
+                HANDLE stopEvent) {
     HANDLE hPipe = CreateFileW(
         kTier2UACPipeName,
         GENERIC_READ | GENERIC_WRITE,
@@ -155,10 +171,10 @@ bool CallBroker(uint16_t op, DWORD sessionId, uint16_t& outStatus, uint32_t& out
     uint32_t sid = static_cast<uint32_t>(sessionId);
     std::memcpy(req + 8, &sid, 4);
 
-    bool ok = WriteExact(hPipe, req, sizeof(req));
+    bool ok = WriteExact(hPipe, req, sizeof(req), stopEvent);
     uint8_t respHdr[12] = {};
     if (ok) {
-        ok = ReadExact(hPipe, respHdr, sizeof(respHdr));
+        ok = ReadExact(hPipe, respHdr, sizeof(respHdr), stopEvent);
     }
     if (ok && std::memcmp(respHdr, kT2CPMagic, 4) != 0) {
         ok = false;
@@ -173,16 +189,14 @@ bool CallBroker(uint16_t op, DWORD sessionId, uint16_t& outStatus, uint32_t& out
         }
     }
     if (ok) {
-        ok = ReadT2CPString(hPipe, outDomain) && ReadT2CPString(hPipe, outUsername);
+        ok = ReadT2CPString(hPipe, outDomain, stopEvent) && ReadT2CPString(hPipe, outUsername, stopEvent);
         if (ok) {
             if (outPassword != nullptr) {
-                ok = ReadT2CPString(hPipe, *outPassword);
+                ok = ReadT2CPString(hPipe, *outPassword, stopEvent);
             } else {
                 std::wstring discard;
-                ok = ReadT2CPString(hPipe, discard);
-                if (!discard.empty()) {
-                    SecureZeroMemory(&discard[0], discard.size() * sizeof(wchar_t));
-                }
+                ok = ReadT2CPString(hPipe, discard, stopEvent);
+                ScrubWString(discard);
             }
         }
     }
@@ -193,11 +207,11 @@ bool CallBroker(uint16_t op, DWORD sessionId, uint16_t& outStatus, uint32_t& out
 
 } // namespace
 
-bool QueryBrokerStatus(DWORD sessionId, BrokerStatus& out) {
+bool QueryBrokerStatus(DWORD sessionId, BrokerStatus& out, HANDLE stopEvent) {
     out = BrokerStatus{};
     uint16_t status = kT2CPStatusNone;
     uint32_t ttl = 0;
-    if (!CallBroker(kT2CPOpPollStatus, sessionId, status, ttl, out.domain, out.username, nullptr)) {
+    if (!CallBroker(kT2CPOpPollStatus, sessionId, status, ttl, out.domain, out.username, nullptr, stopEvent)) {
         return false;
     }
     out.ready = (status == kT2CPStatusReady);
@@ -206,14 +220,15 @@ bool QueryBrokerStatus(DWORD sessionId, BrokerStatus& out) {
     return true;
 }
 
-bool ConsumeBrokerCredential(DWORD sessionId, BrokerCredential& out) {
+bool ConsumeBrokerCredential(DWORD sessionId, BrokerCredential& out, HANDLE stopEvent) {
     out.Scrub();
     out.ready = false;
     out.denied = false;
     out.ttlRemainingSeconds = 0;
     uint16_t status = kT2CPStatusNone;
     uint32_t ttl = 0;
-    if (!CallBroker(kT2CPOpConsumeCred, sessionId, status, ttl, out.domain, out.username, &out.password)) {
+    if (!CallBroker(kT2CPOpConsumeCred, sessionId, status, ttl, out.domain, out.username, &out.password, stopEvent)) {
+        out.Scrub();
         return false;
     }
     out.ready = (status == kT2CPStatusReady);

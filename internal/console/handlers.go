@@ -194,11 +194,11 @@ func (s *Server) Handler() http.Handler {
 	auditRoles := RequireRoles(RoleAdmin, RoleAuditor)
 
 	// UI WebSocket & Viewer reverse proxy
+	if s.relay != nil && strings.TrimSpace(s.cfg.Server.ViewerPublicHost) != "" && s.sessions != nil {
+		s.relay.ConfigureViewerHost(s.cfg.Server.ViewerPublicHost, s.sessions.secret)
+	}
 	mux.Handle("GET /ws/ui", s.sessions.RequireAuth(http.HandlerFunc(s.hub.HandleUIWS)))
-	mux.Handle("/viewer/", s.sessions.RequireAuth(techRoles(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id, _ := IdentityFromContext(r.Context())
-		s.relay.ServeViewer(w, r, id)
-	}))))
+	mux.Handle("/viewer/", s.viewerEntryHandler(techRoles))
 
 	mux.Handle("GET /api/machines", s.sessions.RequireAuth(allRoles(http.HandlerFunc(s.handleListMachines))))
 	mux.Handle("GET /api/machines/{id}/details", s.sessions.RequireAuth(allRoles(http.HandlerFunc(s.handleGetMachineDetails))))
@@ -238,7 +238,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/machines/{id}/files/mkdir", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleCreateMachineDir))))
 	mux.Handle("POST /api/machines/{id}/files/upload", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleUploadMachineFile))))
 	mux.Handle("POST /api/machines/{id}/files/download", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleDownloadMachineFilePost))))
-	mux.Handle("POST /api/machines/{id}/update", s.sessions.RequireAuth(techRoles(http.HandlerFunc(s.handleDispatchUpdate))))
+	mux.Handle("POST /api/machines/{id}/update", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleDispatchUpdate))))
 
 	// Unattended Support Governance endpoints
 	mux.Handle("PUT /api/machines/{id}/unattended-policy", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleUpdateUnattendedPolicy))))
@@ -268,6 +268,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /api/policies/{id}", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleDeletePolicy))))
 	mux.Handle("GET /api/access/overview", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleAccessOverview))))
 	mux.Handle("DELETE /api/access/sessions/{id}", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleRevokeUserSession))))
+	mux.Handle("POST /api/access/totp/{username}/enroll", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleEnrollUserTOTP))))
 	mux.Handle("DELETE /api/access/totp/{username}", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleResetUserTOTP))))
 	mux.Handle("GET /api/diagnostics", s.sessions.RequireAuth(auditRoles(http.HandlerFunc(s.handleDiagnostics))))
 	mux.Handle("GET /api/deployment/info", s.sessions.RequireAuth(adminOnly(http.HandlerFunc(s.handleDeploymentInfo))))
@@ -281,7 +282,108 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", StaticHandler())
 
 	allowDev := s.sessions != nil && s.sessions.devFallbackIdentity() != nil
-	return SecurityHeaders(CSRFProtection(allowDev)(mux))
+	rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.relay != nil {
+			if vh := s.relay.viewerHostAddr(); vh != "" && normalizeHost(r.Host) == normalizeHost(vh) && !strings.HasPrefix(r.URL.Path, "/viewer/") {
+				writeJSONError(w, http.StatusForbidden, "ERR_VIEWER_HOST_ONLY", "this hostname serves isolated viewer traffic only")
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+	return SecurityHeaders(CSRFProtection(allowDev)(rootHandler))
+}
+
+func (s *Server) viewerEntryHandler(techRoles func(http.Handler) http.Handler) http.Handler {
+	mainHostHandler := s.sessions.RequireAuth(techRoles(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, _ := IdentityFromContext(r.Context())
+		vh := s.relay.viewerHostAddr()
+		if vh == "" {
+			s.relay.ServeViewer(w, r, id)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSONError(w, http.StatusForbidden, "ERR_VIEWER_HOST_REQUIRED", "viewer requests must use the configured viewer_public_host")
+			return
+		}
+		trimmed := strings.TrimPrefix(r.URL.Path, "/viewer/")
+		parts := strings.SplitN(trimmed, "/", 2)
+		if len(parts) == 0 || parts[0] == "" {
+			writeJSONError(w, http.StatusNotFound, "ERR_SESSION_NOT_FOUND", "missing session_id")
+			return
+		}
+		sessionID := parts[0]
+		sess, err := s.relay.lookupViewerSession(r.Context(), sessionID)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, "ERR_SESSION_NOT_FOUND", "session not found")
+			return
+		}
+		if id.Role != RoleAdmin && sess.TechnicianID != id.Subject {
+			writeJSONError(w, http.StatusForbidden, "ERR_FORBIDDEN", "session belongs to another technician")
+			return
+		}
+		if (sess.Status != "active" && sess.Status != "awaiting_consent") || time.Now().UTC().After(sess.ExpiresAt) {
+			writeJSONError(w, http.StatusGone, "ERR_SESSION_INACTIVE", "session is not active")
+			return
+		}
+		tok, err := s.relay.MintViewerLaunchToken(sessionID, id.Subject, id.Role, id.SessionID, sess.ExpiresAt)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "ERR_VIEWER_TOKEN", "failed minting viewer launch token")
+			return
+		}
+		scheme := "http"
+		if isHTTPSRequest(r) {
+			scheme = "https"
+		}
+		subPath := "/"
+		if len(parts) == 2 && parts[1] != "" {
+			subPath = "/" + parts[1]
+		}
+		q := r.URL.Query()
+		q.Del("token")
+		q.Set("t2v", tok)
+		http.Redirect(w, r, scheme+"://"+vh+"/viewer/"+sessionID+subPath+"?"+q.Encode(), http.StatusSeeOther)
+	})))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.relay == nil || !s.relay.isIsolatedViewerHost(r.Host) {
+			mainHostHandler.ServeHTTP(w, r)
+			return
+		}
+		trimmed := strings.TrimPrefix(r.URL.Path, "/viewer/")
+		parts := strings.SplitN(trimmed, "/", 2)
+		if len(parts) == 0 || parts[0] == "" {
+			writeJSONError(w, http.StatusNotFound, "ERR_SESSION_NOT_FOUND", "missing session_id")
+			return
+		}
+		sessionID := parts[0]
+		if t2v := r.URL.Query().Get("t2v"); t2v != "" {
+			id, exp, ok := s.relay.ConsumeViewerLaunchToken(t2v, sessionID)
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "ERR_INVALID_VIEWER_TOKEN", "invalid or expired viewer launch token")
+				return
+			}
+			if err := s.relay.issueViewerCookie(w, r, sessionID, id, exp); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "ERR_VIEWER_COOKIE", "failed issuing viewer cookie")
+				return
+			}
+			q := r.URL.Query()
+			q.Del("t2v")
+			q.Del("token")
+			dest := r.URL.Path
+			if enc := q.Encode(); enc != "" {
+				dest += "?" + enc
+			}
+			http.Redirect(w, r, dest, http.StatusSeeOther)
+			return
+		}
+		id, ok := s.relay.authenticateViewerCookie(r, sessionID)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "ERR_VIEWER_AUTH_REQUIRED", "isolated viewer authentication required")
+			return
+		}
+		s.relay.ServeViewer(w, r, id)
+	})
 }
 
 func (s *Server) handleAuthProviders(w http.ResponseWriter, _ *http.Request) {

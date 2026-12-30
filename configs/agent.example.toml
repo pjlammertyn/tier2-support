@@ -29,6 +29,11 @@ expected_sha256 = "<pinned-hex-sha256>"
 expected_signer_thumbprint = "<authenticode-thumbprint>"
 extract_embedded_if_missing = true
 
+[updates]
+# Pinned Authenticode leaf signer thumbprint required for tier2-agent.exe updates and rollback verification.
+# Env override: TIER2_AGENT_EXPECTED_AGENT_SIGNER_THUMBPRINT
+expected_agent_signer_thumbprint = "<agent-authenticode-thumbprint>"
+
 [policy]
 # Env overrides: TIER2_AGENT_POLICY_MAX_SESSION_MINUTES, TIER2_AGENT_POLICY_IDLE_TIMEOUT_MINUTES,
 #                TIER2_AGENT_POLICY_UNATTENDED_APPROVAL_TIMEOUT_SECONDS,

@@ -16,9 +16,15 @@ type AgentConfig struct {
 	Console    AgentConsoleConfig    `toml:"console"`
 	Identity   AgentIdentityConfig   `toml:"identity"`
 	TailRemote AgentTailRemoteConfig `toml:"tailremote"`
+	Updates    AgentUpdatesConfig    `toml:"updates"`
 	Policy     AgentPolicyConfig     `toml:"policy"`
 	UI         AgentUIConfig         `toml:"ui"`
 	Logging    LoggingConfig         `toml:"logging"`
+}
+
+// AgentUpdatesConfig pins Authenticode signer identity for self-updates and rollback verification.
+type AgentUpdatesConfig struct {
+	ExpectedAgentSignerThumbprint string `toml:"expected_agent_signer_thumbprint"`
 }
 
 // AgentUIConfig configures localization, branding, and custom visible texts for endpoint desktop dialogs.
@@ -174,6 +180,7 @@ func applyAgentEnvOverrides(cfg *AgentConfig) {
 	overrideString("TIER2_AGENT_TAILREMOTE_EXPECTED_SHA256", &cfg.TailRemote.ExpectedSHA256)
 	overrideString("TIER2_AGENT_TAILREMOTE_EXPECTED_SIGNER_THUMBPRINT", &cfg.TailRemote.ExpectedSignerThumbprint)
 	overrideBool("TIER2_AGENT_TAILREMOTE_EXTRACT_EMBEDDED_IF_MISSING", &cfg.TailRemote.ExtractEmbeddedIfMissing)
+	overrideString("TIER2_AGENT_EXPECTED_AGENT_SIGNER_THUMBPRINT", &cfg.Updates.ExpectedAgentSignerThumbprint)
 
 	overrideInt("TIER2_AGENT_POLICY_MAX_SESSION_MINUTES", &cfg.Policy.MaxSessionMinutes)
 	overrideInt("TIER2_AGENT_POLICY_IDLE_TIMEOUT_MINUTES", &cfg.Policy.IdleTimeoutMinutes)

@@ -27,6 +27,7 @@ const (
 
 	tokenElevationTypeClass   uint32 = 18
 	tokenLinkedTokenClass     uint32 = 19
+	tokenIsElevatedClass      uint32 = 20
 	tokenElevationTypeLimited uint32 = 3
 
 	winErrInvalidPassword     syscall.Errno = 86
@@ -209,7 +210,15 @@ func logonElevatedPrimaryToken(creds *protocol.PAMCredentials) (windows.Token, s
 		(*byte)(unsafe.Pointer(&elevType)),
 		uint32(unsafe.Sizeof(elevType)),
 		&retLen,
-	); infoErr == nil && elevType == tokenElevationTypeLimited {
+	); infoErr != nil {
+		_ = rawToken.Close()
+		return 0, "", &PAMLogonError{
+			Code:    protocol.ErrCodePAMLogonFailed,
+			Message: fmt.Sprintf("GetTokenInformation(TokenElevationType): %v", infoErr),
+			WinErr:  infoErr,
+		}
+	}
+	if elevType == tokenElevationTypeLimited {
 		var linked struct {
 			LinkedToken windows.Token
 		}
@@ -220,12 +229,34 @@ func logonElevatedPrimaryToken(creds *protocol.PAMCredentials) (windows.Token, s
 			(*byte)(unsafe.Pointer(&linked)),
 			uint32(unsafe.Sizeof(linked)),
 			&linkedLen,
-		); linkErr == nil && linked.LinkedToken != 0 {
+		); linkErr != nil || linked.LinkedToken == 0 {
 			_ = rawToken.Close()
-			srcToken = linked.LinkedToken
+			return 0, "", &PAMLogonError{
+				Code:    protocol.ErrCodePAMLogonFailed,
+				Message: fmt.Sprintf("failed unwrapping elevated linked token for PAM account: %v", linkErr),
+				WinErr:  linkErr,
+			}
 		}
+		_ = rawToken.Close()
+		srcToken = linked.LinkedToken
 	}
 	defer func() { _ = srcToken.Close() }()
+
+	var isElevated uint32
+	var elevLen uint32
+	if elevErr := windows.GetTokenInformation(
+		srcToken,
+		tokenIsElevatedClass,
+		(*byte)(unsafe.Pointer(&isElevated)),
+		uint32(unsafe.Sizeof(isElevated)),
+		&elevLen,
+	); elevErr != nil || isElevated == 0 {
+		return 0, "", &PAMLogonError{
+			Code:    protocol.ErrCodePAMLogonFailed,
+			Message: "PAM account logon token is not elevated",
+			WinErr:  elevErr,
+		}
+	}
 
 	var primaryToken windows.Token
 	if err := windows.DuplicateTokenEx(

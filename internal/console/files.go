@@ -214,28 +214,19 @@ func (s *Server) acquireFilePAM(
 		writeJSONError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
 		return nil, false, false
 	}
+	_, hasActive, err := s.activeSupportSessionForMachine(r.Context(), machineID, id.Subject)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed checking active support session")
+		return nil, false, false
+	}
+	if !hasActive {
+		writeJSONError(w, http.StatusConflict, protocol.ErrCodeActiveSupportSessionRequired, "an active consented support session owned by you is required for file transfer")
+		return nil, false, false
+	}
 	if id.Role != RoleAdmin {
-		_, hasActive, err := s.activeSupportSessionForMachine(r.Context(), machineID, id.Subject)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed checking active support session")
-			return nil, false, false
-		}
-		if !hasActive {
-			writeJSONError(w, http.StatusConflict, protocol.ErrCodeActiveSupportSessionRequired, "an active support session owned by you is required for technician file transfer")
-			return nil, false, false
-		}
 		return &PAMLease{Account: "interactive-user", Source: "user"}, true, true
 	}
 	if !pol.AllowElevatedTerminal {
-		_, hasActive, err := s.activeSupportSessionForMachine(r.Context(), machineID, id.Subject)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "ERR_DB", "failed checking active support session")
-			return nil, false, false
-		}
-		if !hasActive {
-			writeJSONError(w, http.StatusForbidden, "ERR_ELEVATED_FILE_TRANSFER_DISABLED", "elevated file transfer is disabled by policy; start an active support session to use user context")
-			return nil, false, false
-		}
 		return &PAMLease{Account: "interactive-user", Source: "user"}, true, true
 	}
 	if status, code, msg, ok := s.verifyStepUpTOTP(r.Context(), id, totpCode); !ok {

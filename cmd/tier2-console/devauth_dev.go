@@ -36,6 +36,8 @@ func (f *devAuthFlags) insecureHTTP() bool {
 	return f != nil && f.insecure != nil && *f.insecure
 }
 
+func requirePersistentSessionSecret() bool { return false }
+
 func isLoopbackListenAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {

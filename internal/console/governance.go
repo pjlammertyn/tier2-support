@@ -326,7 +326,7 @@ func defaultGlobalPolicy() Policy {
 		AllowRemoteUACControl:         true,
 		AllowUnattendedUserUnlock:     false,
 		RequireTicketRegex:            "",
-		RequireEnrollmentApproval:     false,
+		RequireEnrollmentApproval:     true,
 		AllowTerminal:                 true,
 		AllowElevatedTerminal:         false,
 		MaxTerminalMinutes:            15,

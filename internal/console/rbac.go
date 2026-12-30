@@ -198,6 +198,11 @@ func (sm *SessionManager) devFallbackIdentity() *Identity {
 
 // NewSessionManager creates a SessionManager using secretEnv (or an ephemeral 32-byte random key if unset).
 func NewSessionManager(store *Store, secretEnv string, ttlMinutes int) (*SessionManager, error) {
+	return NewSessionManagerWithOptions(store, secretEnv, ttlMinutes, false)
+}
+
+// NewSessionManagerWithOptions creates a SessionManager; when requirePersistent is true, secretEnv must supply >= 32 bytes.
+func NewSessionManagerWithOptions(store *Store, secretEnv string, ttlMinutes int, requirePersistent bool) (*SessionManager, error) {
 	var secret []byte
 	if secretEnv != "" {
 		if raw := strings.TrimSpace(os.Getenv(secretEnv)); raw != "" {
@@ -210,6 +215,9 @@ func NewSessionManager(store *Store, secretEnv string, ttlMinutes int) (*Session
 		}
 	}
 	if len(secret) == 0 {
+		if requirePersistent {
+			return nil, fmt.Errorf("persistent session secret env var %q must be set (>= 32 bytes) in production builds", secretEnv)
+		}
 		secret = make([]byte, 32)
 		if _, err := rand.Read(secret); err != nil {
 			return nil, fmt.Errorf("generating ephemeral session secret: %w", err)

@@ -11,7 +11,8 @@ All Console HTTP handlers are wired in [handlers.go](file:///c:/git/tier2-suppor
 | `POST` | `/auth/logout` | Optional cookie | Deletes the DB session, logs `AUTH_LOGOUT`, and clears the `tier2_session` cookie. |
 | `GET` | `/auth/oidc/login` | Public | Initiates OIDC Authorization Code + PKCE (`S256`) redirect. |
 | `GET` | `/auth/oidc/callback` | Public | Validates `state`/`nonce`/ID token/`amr` MFA claim, resolves RBAC, issues session cookie. |
-| `POST` | `/auth/ad/login` | Public | Authenticates `{ username, password, totp_code? }` via LDAPS; returns `401 TOTP_ENROLL_REQUIRED` (`enrollment_uri`) or `401 TOTP_REQUIRED` when step-up MFA is required. |
+| `POST` | `/auth/ad/login` | Public | Authenticates `{ username, password, totp_code? }` via LDAPS; with default `allow_self_enroll_totp = false`, returns `403 ERR_TOTP_ENROLLMENT_REQUIRED` until an admin provisions enrollment via `POST /api/access/totp/{username}/enroll`; otherwise returns `401 TOTP_ENROLL_REQUIRED` (`enrollment_uri`) or `401 TOTP_REQUIRED`. |
+| `POST` | `/api/access/totp/{username}/enroll` | `admin` | Provisions or resets an unconfirmed encrypted TOTP secret for `username` and returns its `otpauth://` URI. |
 
 ## Agent mTLS & Enrollment Endpoints
 
@@ -29,7 +30,7 @@ All Console HTTP handlers are wired in [handlers.go](file:///c:/git/tier2-suppor
 | Method | Path | Allowed Roles | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/ws/ui` | `admin`, `technician`, `auditor` | Streams role-filtered `SNAPSHOT` and real-time events (`MACHINE_UPDATED`, `SESSION_UPDATED`, `UNATTENDED_GRANT_UPDATED`, `UNATTENDED_POLICY_UPDATED`, `RELEASE_UPDATED`, `INTEGRITY_VIOLATION`, `EMERGENCY_KILL`). |
-| `ANY` | `/viewer/{session_id}/*` | Session owner or `admin` | Proxies HTTP/WebSocket traffic over `yamux` to `127.0.0.1:7444` with `Sec-Fetch-Site` (`same-origin`/`none`) and `Origin` validation on all HTTP methods (including `GET`/`HEAD` and WebSocket upgrades), server-side `Cookie: tr_direct` / `Bearer` token injection (stripping `?token=` to avoid TailRemote's redirect loop), loopback `Origin`/`Referer` normalization, SDP Answer rewriting (`<public_udp_ip>:3478`), and root-relative HTML/JS/manifest/header rewriting under `/viewer/{session_id}/` ([Architecture](architecture.md#tailremote-root-relative-url-rewriting-viewer-relay)). |
+| `ANY` | `/viewer/{session_id}/*` | Session owner or `admin` | When `server.viewer_public_host` is configured, the main console host issues a single-use 30s `?t2v=` handoff redirect (`303`) to the isolated viewer origin, which sets a `tier2_viewer` cookie scoped strictly to `/viewer/{session_id}/` and rejects non-`/viewer/` paths (`403 ERR_VIEWER_HOST_ONLY`). Proxies HTTP/WebSocket traffic over `yamux` to `127.0.0.1:7444` with `form-action 'none'` CSP, `Sec-Fetch-Site` (`same-origin`/`none`) and `Origin` validation on all HTTP methods (including `GET`/`HEAD` and WebSocket upgrades), server-side `Cookie: tr_direct` / `Bearer` token injection (stripping `?token=` to avoid TailRemote's redirect loop), loopback `Origin`/`Referer` normalization, SDP Answer rewriting (`<public_udp_ip>:3478`), and root-relative HTML/JS/manifest/header rewriting under `/viewer/{session_id}/` ([Architecture](architecture.md#tailremote-root-relative-url-rewriting-viewer-relay)). |
 | `GET` | `/api/machines` | All authenticated | Lists enrolled endpoints with live `connected` state. |
 | `PUT` | `/api/machines/{id}/comments` | `admin`, `technician` | Updates persistent device comments (`{ comments }`, max 2000 chars), logs `MACHINE_COMMENTS_UPDATED`, and broadcasts `MACHINE_UPDATED`. |
 | `GET` | `/api/sessions` | All authenticated | Lists active/pending sessions (`viewer_path` only; secrets omitted). |
@@ -53,10 +54,10 @@ All Console HTTP handlers are wired in [handlers.go](file:///c:/git/tier2-suppor
 | `DELETE` | `/api/branding` | `admin` | Clears GUI branding overrides back to `console.toml` / built-in defaults and syncs endpoints. |
 | `GET` | `/api/pam/status` | Any authenticated | Returns current PAM provider mode (`openbao` \| `manual` \| `system`), resolved Tier2 account, `lock_username`, `cache_ttl_minutes`, and `cached` unlock state. |
 | `POST` | `/api/pam/clear-cache` | Any authenticated | Wipes the caller's in-memory manual PAM password cache. |
-| `POST` | `/api/machines/{id}/terminal/start` | `admin` | Starts a Managed Terminal session over Yamux `T2TR`; accepts `{ ticket_ref?, reason?, totp_code?, cols?, rows?, pam_domain?, pam_username?, pam_password? }` and returns `{ term_session_id, pam_provider?, pam_account? }`. |
-| `GET` (WS) | `/ws/terminal/{term_session_id}` | `admin` | Bidirectional WebSocket proxying interactive shell I/O and resize frames onto the agent's `T2TR` Yamux stream. |
+| `POST` | `/api/machines/{id}/terminal/start` | `admin`, `technician` (elevated: `admin`) | Requires an active, consented, caller-owned support session (`409 ERR_ACTIVE_SESSION_REQUIRED`). Starts a Managed Terminal session over Yamux `T2TR`; accepts `{ privilege?, shell?, ticket_ref?, reason?, totp_code?, cols?, rows?, pam_domain?, pam_username?, pam_password? }` and returns `{ terminal_id, ws_path, pam_provider?, pam_account? }`. OIDC and AD admins both fail closed on step-up TOTP when `require_mfa` + `require_totp_stepup` are enabled. |
+| `GET` (WS) | `/ws/terminal/{term_session_id}` | Creating operator session | Bidirectional WebSocket proxying interactive shell I/O and resize frames onto the agent's `T2TR` Yamux stream. |
 | `POST` | `/api/machines/{id}/terminal/stop` | `admin` | Closes active Managed Terminal session(s) on the machine. |
-| `POST` | `/api/machines/{id}/files/list` | `admin`, `technician` | Lists remote directory entries via `T2FS` (`--file-worker`); JSON body `{ path?, pam_domain?, pam_username?, pam_password? }` keeps manual PAM credentials out of URLs. Legacy `GET` query form remains supported in `system` mode. |
+| `POST` | `/api/machines/{id}/files/list` | `admin`, `technician` | Lists remote directory entries via `T2FS` (`--file-worker`); admin file transfer requires an active, consented, caller-owned support session (`409 ERR_ACTIVE_SESSION_REQUIRED`). JSON body `{ path?, pam_domain?, pam_username?, pam_password? }` keeps manual PAM credentials out of URLs. Legacy `GET` query form remains supported in `system` mode. |
 | `POST` | `/api/machines/{id}/files/download` | `admin`, `technician` | Streams a remote file download via `T2FS` using a JSON body `{ path, pam_* }` (legacy `GET` supported in `system` mode). |
 | `POST` | `/api/machines/{id}/files/upload` | `admin`, `technician` | Multipart upload (`path`, `file`, optional `pam_domain`/`pam_username`/`pam_password` form fields) to an endpoint over `T2FS`. |
 | `GET` | `/api/elevated-apps/presets` | `admin`, `technician` | Lists built-in admin tool presets (`cmd`, `powershell`, `regedit`, `mmc`, `services`, `eventvwr`, `taskmgr`, `devmgmt`, `lusrmgr`). |
@@ -90,7 +91,9 @@ All Console HTTP handlers are wired in [handlers.go](file:///c:/git/tier2-suppor
 - `INTEGRITY_VIOLATION`: `{ code, details }`
 
 ### Yamux Sub-Stream & Broker Protocols
-- `T2TR` (`internal/agent/terminal_windows.go`): Managed Terminal stream carrying PAM credentials, ConPTY dimensions, stdin/stdout frames, and resize events.
-- `T2FS` (`internal/agent/files.go`): File Transfer stream running filesystem operations inside an isolated `--file-worker` child process under the PAM Tier2 Admin token.
-- `T2EA` (`internal/agent/apps_windows.go`): Elevated GUI App control stream spawning tools on `WinSta0\Default` with temporary desktop ACE grants (`--grant-desktop-sid`) and kill-on-close Windows Job Objects.
-- `T2UA` (`internal/agent/uac_protocol.go`): UAC Injection RPC (`stage`, `status`, `cancel`) feeding the endpoint's `SYSTEM`-only Named Pipe broker (`\\.\pipe\Tier2SupportUACBroker`), consumed by `Tier2CredProvider.dll` over the `T2CP` binary UTF-16LE protocol.
+- `POST /api/machines/{id}/update`: `admin`-only release dispatch to an approved online endpoint.
+- `T2TR` (`internal/agent/terminal_windows.go`): Managed Terminal stream carrying PAM credentials (mandatory for `elevated` on Windows), ConPTY dimensions, stdin/stdout frames, and resize events. Enforces an active consented session and closes child processes via kill-on-close Job Objects.
+- `T2FS` (`internal/agent/files.go`): File Transfer stream requiring an active consented session on Windows (including PAM operations) and running inside an isolated `--file-worker` child process with reparse-point checks and atomic `FileRenameInfo` commits.
+- `T2EA` (`internal/agent/apps_windows.go`): Elevated GUI App control stream spawning tools on `WinSta0\Default` with minimal GUI ACE grants strictly for the token's Logon SID (`--grant-desktop-sid`, revoked on exit via `--revoke-desktop-sid`) and kill-on-close Windows Job Objects.
+- `T2UA` (`internal/agent/uac_protocol.go`): UAC Injection RPC (`stage`, `status`, `cancel`, `type`, `send_sas`) feeding the endpoint's single-instance `SYSTEM`-only Named Pipe broker (`\\.\pipe\Tier2SupportUACBroker`), consumed by `Tier2CredProvider.dll` over the `T2CP` binary UTF-16LE protocol with session-ID matching.
+- `T2SP` (`internal/protocol/udp_frame.go`): HMAC-SHA256 UDP `:3478` media relay using `FrameTypeMedia (0x02)` for Agent -> Console and `FrameTypeMediaC2A (0x03)` for Console -> Agent.

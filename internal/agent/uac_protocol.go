@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"tier2-support/internal/protocol"
 )
@@ -187,15 +188,15 @@ func (b *UACBroker) statusLocked(providerInstalled bool) protocol.UACInjectionSt
 	return out
 }
 
-func (b *UACBroker) consumeLocked() (domain, username, password string, ttlRem uint32, ok bool) {
+func (b *UACBroker) consumeLocked() (domain, username string, password []byte, ttlRem uint32, ok bool) {
 	if b.staged == nil {
-		return "", "", "", 0, false
+		return "", "", nil, 0, false
 	}
 	now := time.Now().UTC()
 	if !now.Before(b.staged.expiresAt) {
 		b.staged.scrub()
 		b.staged = nil
-		return "", "", "", 0, false
+		return "", "", nil, 0, false
 	}
 	rem := int(time.Until(b.staged.expiresAt).Seconds())
 	if rem < 1 {
@@ -203,7 +204,8 @@ func (b *UACBroker) consumeLocked() (domain, username, password string, ttlRem u
 	}
 	domain = b.staged.domain
 	username = b.staged.username
-	password = string(b.staged.password)
+	password = make([]byte, len(b.staged.password))
+	copy(password, b.staged.password)
 	b.staged.scrub()
 	b.staged = nil
 	return domain, username, password, uint32(rem), true
@@ -236,9 +238,15 @@ func ReadT2CPRequest(r io.Reader) (T2CPRequest, error) {
 
 // WriteT2CPResponse serializes a T2CP response header + 3 length-prefixed UTF-16LE strings and wipes the buffer.
 func WriteT2CPResponse(w io.Writer, status uint16, ttlRemaining uint32, domain, username, password string) error {
+	pw := []byte(password)
+	defer clear(pw)
+	return writeT2CPResponseBytes(w, status, ttlRemaining, domain, username, pw)
+}
+
+func writeT2CPResponseBytes(w io.Writer, status uint16, ttlRemaining uint32, domain, username string, password []byte) error {
 	domU16 := encodeUTF16StringBounded(domain)
 	usrU16 := encodeUTF16StringBounded(username)
-	pwdU16 := encodeUTF16StringBounded(password)
+	pwdU16 := encodeUTF16BytesBounded(password)
 	defer clear(pwdU16)
 
 	totalLen := 12 + (4 + len(domU16)*2) + (4 + len(usrU16)*2) + (4 + len(pwdU16)*2)
@@ -257,6 +265,27 @@ func WriteT2CPResponse(w io.Writer, status uint16, ttlRemaining uint32, domain, 
 
 	_, err := w.Write(buf)
 	return err
+}
+
+func encodeUTF16BytesBounded(b []byte) []uint16 {
+	if len(b) == 0 {
+		return nil
+	}
+	out := make([]uint16, 0, len(b))
+	for i := 0; i < len(b) && len(out) < maxT2CPStringChars; {
+		r, size := utf8.DecodeRune(b[i:])
+		i += size
+		r1, r2 := utf16.EncodeRune(r)
+		if r1 == 0xFFFD && r2 == 0xFFFD {
+			out = append(out, uint16(r))
+			continue
+		}
+		if len(out)+2 > maxT2CPStringChars {
+			break
+		}
+		out = append(out, uint16(r1), uint16(r2))
+	}
+	return out
 }
 
 func encodeUTF16StringBounded(s string) []uint16 {
@@ -282,17 +311,32 @@ func writeUTF16Bytes(dst []byte, off int, u []uint16) int {
 
 // HandleT2CPConnection services one request from the Windows Credential Provider over the pipe.
 func (b *UACBroker) HandleT2CPConnection(rw io.ReadWriter, callerTrusted bool) {
+	b.HandleT2CPConnectionWithSession(rw, callerTrusted, 0, true)
+}
+
+// HandleT2CPConnectionWithSession services one request from the Windows Credential Provider,
+// enforcing client session matching and active-session gating before releasing staged credentials.
+func (b *UACBroker) HandleT2CPConnectionWithSession(rw io.ReadWriter, callerTrusted bool, clientSessionID uint32, sessionActive bool) {
+	if !callerTrusted {
+		_ = WriteT2CPResponse(rw, T2CPStatusDenied, 0, "", "", "")
+		return
+	}
 	req, err := ReadT2CPRequest(rw)
 	if err != nil {
 		return
 	}
-	if !callerTrusted {
+	if clientSessionID != 0 && req.SessionID != clientSessionID {
+		slog.Warn("rejected T2CP request with mismatched session_id", "req_session_id", req.SessionID, "client_session_id", clientSessionID)
 		_ = WriteT2CPResponse(rw, T2CPStatusDenied, 0, "", "", "")
 		return
 	}
 
 	switch req.Op {
 	case T2CPOpPollStatus:
+		if !sessionActive {
+			_ = WriteT2CPResponse(rw, T2CPStatusNone, 0, "", "", "")
+			return
+		}
 		b.mu.Lock()
 		st := b.statusLocked(true)
 		var dom, usr string
@@ -308,15 +352,20 @@ func (b *UACBroker) HandleT2CPConnection(rw io.ReadWriter, callerTrusted bool) {
 		_ = WriteT2CPResponse(rw, T2CPStatusReady, uint32(st.TTLRemainingSeconds), dom, usr, "")
 
 	case T2CPOpConsumeCred:
+		if !sessionActive {
+			_ = WriteT2CPResponse(rw, T2CPStatusDenied, 0, "", "", "")
+			return
+		}
 		b.mu.Lock()
 		dom, usr, pwd, ttlRem, ok := b.consumeLocked()
 		b.mu.Unlock()
+		defer clear(pwd)
 		if !ok {
 			_ = WriteT2CPResponse(rw, T2CPStatusNone, 0, "", "", "")
 			return
 		}
 		slog.Info("staged UAC credential consumed by consent.exe", "username", usr, "domain", dom, "session_id", req.SessionID)
-		_ = WriteT2CPResponse(rw, T2CPStatusReady, ttlRem, dom, usr, pwd)
+		_ = writeT2CPResponseBytes(rw, T2CPStatusReady, ttlRem, dom, usr, pwd)
 
 	default:
 		_ = WriteT2CPResponse(rw, T2CPStatusNone, 0, "", "", "")
@@ -419,6 +468,7 @@ func (a *Agent) handleUACStream(_ context.Context, stream net.Conn) {
 	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
 	env, err := protocol.ReadFrame(stream)
 	_ = stream.SetReadDeadline(time.Time{})
+	defer clear(env.Payload)
 	if err != nil {
 		writeUACResp(stream, protocol.UACInjectionResponse{
 			OK:    false,
@@ -429,7 +479,9 @@ func (a *Agent) handleUACStream(_ context.Context, stream net.Conn) {
 	}
 
 	var req protocol.UACInjectionRequest
-	if err := env.DecodePayload(&req); err != nil {
+	err = env.DecodePayload(&req)
+	clear(env.Payload)
+	if err != nil {
 		writeUACResp(stream, protocol.UACInjectionResponse{
 			OK:    false,
 			Code:  "ERR_BAD_REQUEST",
@@ -437,18 +489,24 @@ func (a *Agent) handleUACStream(_ context.Context, stream net.Conn) {
 		})
 		return
 	}
-
-	a.mu.Lock()
-	hasActiveSession := a.activeSession != nil
-	a.mu.Unlock()
-	if !hasActiveSession && req.Op != protocol.UACOpStatus && req.Op != protocol.UACOpCancel {
+	defer func() {
 		if req.Credentials != nil {
 			req.Credentials.Password = ""
 		}
+	}()
+
+	a.mu.Lock()
+	hasActiveSession := a.activeSession != nil && !a.unattendedPromptOpen
+	sessMode := ""
+	if a.activeSession != nil {
+		sessMode = a.activeSession.mode
+	}
+	a.mu.Unlock()
+	if !hasActiveSession && req.Op != protocol.UACOpStatus && req.Op != protocol.UACOpCancel {
 		writeUACResp(stream, protocol.UACInjectionResponse{
 			OK:    false,
 			Code:  protocol.ErrCodeActiveSupportSessionRequired,
-			Error: "an active support session is required for UAC operations",
+			Error: "an active consented support session is required for UAC operations",
 		})
 		return
 	}
@@ -535,7 +593,23 @@ func (a *Agent) handleUACStream(_ context.Context, stream net.Conn) {
 			})
 			return
 		}
-		if req.LogonUIOnly && strings.TrimSpace(req.ExpectedUser) != "" {
+		if (req.AllowLogonUI || req.LogonUIOnly) && sessMode != protocol.SessionModeUnattended {
+			writeUACResp(stream, protocol.UACInjectionResponse{
+				OK:    false,
+				Code:  protocol.ErrCodeUACNotActive,
+				Error: "LogonUI credential typing is only permitted during an unattended maintenance session",
+			})
+			return
+		}
+		if req.LogonUIOnly {
+			if strings.TrimSpace(req.ExpectedUser) == "" {
+				writeUACResp(stream, protocol.UACInjectionResponse{
+					OK:    false,
+					Code:  protocol.ErrCodeDifferentUserLoggedIn,
+					Error: "LogonUI unlock requires an explicit expected_user",
+				})
+				return
+			}
 			activeUser, activeState := a.platform.GetActiveConsoleUser()
 			if !isUserSessionAllowedForGrant(req.ExpectedUser, activeUser, activeState) {
 				writeUACResp(stream, protocol.UACInjectionResponse{

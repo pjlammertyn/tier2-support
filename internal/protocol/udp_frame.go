@@ -23,8 +23,12 @@ const (
 
 	// FrameTypeRegister keeps the agent's outbound UDP pinhole open and binds its source addr.
 	FrameTypeRegister byte = 0x01
-	// FrameTypeMedia wraps DTLS-SRTP or STUN datagrams between Console and Agent.
+	// FrameTypeMedia wraps DTLS-SRTP or STUN datagrams from Agent to Console.
 	FrameTypeMedia byte = 0x02
+	// FrameTypeMediaC2A wraps DTLS-SRTP or STUN datagrams from Console to Agent (prevents cross-direction reflection).
+	FrameTypeMediaC2A byte = 0x03
+	// MaxUDPMediaPayloadBytes caps inner DTLS/STUN media payloads forwarded over T2SP.
+	MaxUDPMediaPayloadBytes = 65000
 
 	stunMagicCookie          uint32 = 0x2112A442
 	stunAttrUsername         uint16 = 0x0006
@@ -83,7 +87,7 @@ func DecodeUDPFrame(datagram []byte) (UDPFrame, error) {
 	if datagram[4] != T2SPVersion {
 		return f, fmt.Errorf("%w: unsupported version %d", ErrInvalidUDPFrame, datagram[4])
 	}
-	if datagram[5] != FrameTypeRegister && datagram[5] != FrameTypeMedia {
+	if datagram[5] != FrameTypeRegister && datagram[5] != FrameTypeMedia && datagram[5] != FrameTypeMediaC2A {
 		return f, fmt.Errorf("%w: unknown type %d", ErrInvalidUDPFrame, datagram[5])
 	}
 	f.Version = datagram[4]

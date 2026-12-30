@@ -31,7 +31,9 @@ var (
 	procConnectNamedPipe            = uacKernel32.NewProc("ConnectNamedPipe")
 	procDisconnectNamedPipe         = uacKernel32.NewProc("DisconnectNamedPipe")
 	procGetNamedPipeClientProcessId = uacKernel32.NewProc("GetNamedPipeClientProcessId")
-	procFlushFileBuffers            = uacKernel32.NewProc("FlushFileBuffers")
+	procGetSystemWindowsDirectoryW  = uacKernel32.NewProc("GetSystemWindowsDirectoryW")
+	procImpersonateNamedPipeClient  = windows.NewLazySystemDLL("advapi32.dll").NewProc("ImpersonateNamedPipeClient")
+	procRevertToSelf                = windows.NewLazySystemDLL("advapi32.dll").NewProc("RevertToSelf")
 
 	procOpenInputDesktop         = uacUser32.NewProc("OpenInputDesktop")
 	procSetThreadDesktop         = uacUser32.NewProc("SetThreadDesktop")
@@ -41,6 +43,7 @@ var (
 	procGetWindowThreadProcessId = uacUser32.NewProc("GetWindowThreadProcessId")
 	procSendInput                = uacUser32.NewProc("SendInput")
 	procGetAsyncKeyState         = uacUser32.NewProc("GetAsyncKeyState")
+	procBlockInput               = uacUser32.NewProc("BlockInput")
 )
 
 const (
@@ -78,16 +81,100 @@ type winInput struct {
 }
 
 const (
-	uacPipeAccessDuplex          uint32 = 0x00000003 | windows.FILE_FLAG_OVERLAPPED
+	uacPipeAccessDuplex          uint32 = 0x00000003 | windows.FILE_FLAG_OVERLAPPED | windows.FILE_FLAG_FIRST_PIPE_INSTANCE
 	uacPipeTypeMessageMode       uint32 = 0x00000004 | 0x00000002 | 0x00000000 | 0x00000008 // PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS
-	uacPipeMaxInstances          uint32 = 4
+	uacPipeMaxInstances          uint32 = 1
 	uacPipeBufferSize            uint32 = 4096
+	uacPipeIOTimeout                    = 3 * time.Second
 	uacCredProviderRegKey               = `SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\` + UACCredProviderCLSID
 	uacCLSIDRegKey                      = `SOFTWARE\Classes\CLSID\` + UACCredProviderCLSID
 	uacInprocServerRegKey               = uacCLSIDRegKey + `\InprocServer32`
 )
 
+func getSystemWindowsDir() string {
+	buf := make([]uint16, windows.MAX_PATH)
+	n, _, _ := procGetSystemWindowsDirectoryW.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 || n >= uintptr(len(buf)) {
+		return `C:\Windows`
+	}
+	return filepath.Clean(windows.UTF16ToString(buf[:n]))
+}
+
+type overlappedPipeConn struct {
+	h        windows.Handle
+	deadline time.Time
+}
+
+func (c *overlappedPipeConn) Read(p []byte) (int, error) {
+	return c.doIO(p, true)
+}
+
+func (c *overlappedPipeConn) Write(p []byte) (int, error) {
+	return c.doIO(p, false)
+}
+
+func (c *overlappedPipeConn) doIO(p []byte, isRead bool) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = windows.CloseHandle(ev) }()
+
+	var ov windows.Overlapped
+	ov.HEvent = ev
+	var done uint32
+	if isRead {
+		err = windows.ReadFile(c.h, p, &done, &ov)
+	} else {
+		err = windows.WriteFile(c.h, p, &done, &ov)
+	}
+	if err == nil {
+		return int(done), nil
+	}
+	if !errors.Is(err, windows.ERROR_IO_PENDING) {
+		if isRead && errors.Is(err, windows.ERROR_MORE_DATA) {
+			return int(done), nil
+		}
+		return int(done), err
+	}
+	waitMs := uint32(uacPipeIOTimeout / time.Millisecond)
+	if !c.deadline.IsZero() {
+		rem := time.Until(c.deadline)
+		if rem <= 0 {
+			_ = windows.CancelIoEx(c.h, &ov)
+			var ignored uint32
+			_ = windows.GetOverlappedResult(c.h, &ov, &ignored, true)
+			return 0, context.DeadlineExceeded
+		}
+		waitMs = uint32(rem / time.Millisecond)
+		if waitMs == 0 {
+			waitMs = 1
+		}
+	}
+	res, wErr := windows.WaitForSingleObject(ev, waitMs)
+	if res != windows.WAIT_OBJECT_0 {
+		_ = windows.CancelIoEx(c.h, &ov)
+		var ignored uint32
+		_ = windows.GetOverlappedResult(c.h, &ov, &ignored, true)
+		if wErr != nil {
+			return 0, wErr
+		}
+		return 0, context.DeadlineExceeded
+	}
+	if err := windows.GetOverlappedResult(c.h, &ov, &done, false); err != nil {
+		if isRead && errors.Is(err, windows.ERROR_MORE_DATA) {
+			return int(done), nil
+		}
+		return int(done), err
+	}
+	return int(done), nil
+}
+
 // StartUACPipeServer serves the SYSTEM-only Named Pipe consumed by Tier2CredProvider.dll on WinSta0\Winlogon.
+// It owns a single persistent FILE_FLAG_FIRST_PIPE_INSTANCE handle for its entire lifetime.
 func (a *Agent) StartUACPipeServer(ctx context.Context) {
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)")
 	if err != nil {
@@ -108,22 +195,15 @@ func (a *Agent) StartUACPipeServer(ctx context.Context) {
 	broker := a.getUACBroker()
 	slog.Info("UAC Secure-Desktop Named Pipe broker starting", "pipe", UACPipeName)
 
-	const fileFlagFirstPipeInstance uint32 = 0x00080000
-	firstInstance := true
-
+	var hPipe windows.Handle
+	backoff := 2 * time.Second
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		accessFlags := uacPipeAccessDuplex
-		if firstInstance {
-			accessFlags |= fileFlagFirstPipeInstance
-			firstInstance = false
-		}
-
 		hPipeRaw, _, createErr := procCreateNamedPipeW.Call(
 			uintptr(unsafe.Pointer(pipeNamePtr)),
-			uintptr(accessFlags),
+			uintptr(uacPipeAccessDuplex),
 			uintptr(uacPipeTypeMessageMode),
 			uintptr(uacPipeMaxInstances),
 			uintptr(uacPipeBufferSize),
@@ -132,37 +212,51 @@ func (a *Agent) StartUACPipeServer(ctx context.Context) {
 			uintptr(unsafe.Pointer(&sa)),
 		)
 		runtime.KeepAlive(sd)
+		hPipe = windows.Handle(hPipeRaw)
+		if hPipe != windows.InvalidHandle && hPipe != 0 {
+			break
+		}
+		var errno syscall.Errno
+		if errors.As(createErr, &errno) && errno == windows.ERROR_ACCESS_DENIED {
+			slog.Warn("UAC CreateNamedPipeW access denied; retrying", "backoff", backoff, "error", createErr)
+		} else {
+			slog.Warn("UAC CreateNamedPipeW failed; retrying", "backoff", backoff, "error", createErr)
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+	}
+	defer func() { _ = windows.CloseHandle(hPipe) }()
 
-		hPipe := windows.Handle(hPipeRaw)
-		if hPipe == windows.InvalidHandle || hPipe == 0 {
-			var errno syscall.Errno
-			if errors.As(createErr, &errno) && errno == windows.ERROR_ACCESS_DENIED {
-				slog.Debug("UAC Named Pipe server skipped (insufficient privilege outside SCM)", "error", createErr)
-				return
-			}
-			slog.Warn("UAC CreateNamedPipeW failed", "error", createErr)
+	for {
+		if ctx.Err() != nil {
 			return
 		}
-
 		connected, waitErr := waitNamedPipeClient(ctx, hPipe)
 		if waitErr != nil || !connected {
-			_ = windows.CloseHandle(hPipe)
 			if ctx.Err() != nil {
 				return
 			}
+			_, _, _ = procDisconnectNamedPipe.Call(uintptr(hPipe))
 			continue
 		}
 
-		// Handle each pipe client sequentially/quickly and immediately close instance.
-		trusted := isTrustedUACCredentialClient(hPipe)
+		trusted, clientSessID := isTrustedUACCredentialClient(hPipe)
 		if !trusted {
 			slog.Warn("rejected untrusted client on UAC Named Pipe broker")
+			_, _, _ = procDisconnectNamedPipe.Call(uintptr(hPipe))
+			continue
 		}
-		f := os.NewFile(uintptr(hPipe), "uac-pipe")
-		broker.HandleT2CPConnection(f, trusted)
-		_, _, _ = procFlushFileBuffers.Call(uintptr(hPipe))
+		conn := &overlappedPipeConn{h: hPipe, deadline: time.Now().Add(uacPipeIOTimeout)}
+		broker.HandleT2CPConnectionWithSession(conn, true, clientSessID, a.hasActiveSession() && !a.isUnattendedPromptOpen())
 		_, _, _ = procDisconnectNamedPipe.Call(uintptr(hPipe))
-		_ = f.Close()
 	}
 }
 
@@ -216,58 +310,109 @@ func waitNamedPipeClient(ctx context.Context, hPipe windows.Handle) (bool, error
 	}
 }
 
-func isTrustedUACCredentialClient(hPipe windows.Handle) bool {
+func isTrustedUACCredentialClient(hPipe windows.Handle) (bool, uint32) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if rImp, _, _ := procImpersonateNamedPipeClient.Call(uintptr(hPipe)); rImp == 0 {
+		return false, 0
+	}
+	var threadTok windows.Token
+	impErr := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &threadTok)
+	_, _, _ = procRevertToSelf.Call()
+	if impErr != nil {
+		return false, 0
+	}
+	impTU, impTUErr := threadTok.GetTokenUser()
+	_ = threadTok.Close()
+	if impTUErr != nil || impTU == nil || impTU.User.Sid == nil || impTU.User.Sid.String() != "S-1-5-18" {
+		return false, 0
+	}
+
 	var pid uint32
 	r1, _, _ := procGetNamedPipeClientProcessId.Call(uintptr(hPipe), uintptr(unsafe.Pointer(&pid)))
 	if r1 == 0 || pid == 0 {
-		return false
+		return false, 0
 	}
 	hProc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return false
+		return false, 0
 	}
 	defer func() { _ = windows.CloseHandle(hProc) }()
 
 	var tok windows.Token
 	if err := windows.OpenProcessToken(hProc, windows.TOKEN_QUERY, &tok); err != nil {
-		return false
+		return false, 0
 	}
 	defer func() { _ = tok.Close() }()
 	tu, err := tok.GetTokenUser()
 	if err != nil || tu == nil || tu.User.Sid == nil || tu.User.Sid.String() != "S-1-5-18" {
-		return false
+		return false, 0
 	}
 	var clientSessionID uint32
 	if err := windows.ProcessIdToSessionId(pid, &clientSessionID); err != nil {
-		return false
+		return false, 0
 	}
-	if activeSess := windows.WTSGetActiveConsoleSessionId(); activeSess != 0xFFFFFFFF && clientSessionID != activeSess {
-		return false
+	activeSess := windows.WTSGetActiveConsoleSessionId()
+	if activeSess == 0xFFFFFFFF || clientSessionID != activeSess {
+		return false, 0
 	}
 
 	buf := make([]uint16, windows.MAX_PATH*2)
 	size := uint32(len(buf))
 	if err := windows.QueryFullProcessImageName(hProc, 0, &buf[0], &size); err != nil {
-		return false
+		return false, 0
 	}
 	exePath := filepath.Clean(windows.UTF16ToString(buf[:size]))
-	sysRoot := os.Getenv("SystemRoot")
-	if sysRoot == "" {
-		sysRoot = `C:\Windows`
-	}
+	sysRoot := getSystemWindowsDir()
 	consentPath := filepath.Clean(filepath.Join(sysRoot, "System32", "consent.exe"))
 	logonUIPath := filepath.Clean(filepath.Join(sysRoot, "System32", "LogonUI.exe"))
-	return strings.EqualFold(exePath, consentPath) || strings.EqualFold(exePath, logonUIPath)
+	if strings.EqualFold(exePath, consentPath) || strings.EqualFold(exePath, logonUIPath) {
+		return true, clientSessionID
+	}
+	return false, 0
+}
+
+func validateCredProviderDLLPath(dllPath string) (string, error) {
+	trimmed := strings.TrimSpace(dllPath)
+	if trimmed == "" {
+		return "", errors.New("path to Tier2CredProvider.dll is required")
+	}
+	if err := validateAgentLocalPath(trimmed); err != nil {
+		return "", err
+	}
+	cleanDLL := filepath.Clean(strings.ReplaceAll(trimmed, "/", `\`))
+	if !strings.EqualFold(filepath.Ext(cleanDLL), ".dll") {
+		return "", errors.New("Credential Provider path must be a .dll file")
+	}
+	if err := validateNoReparsePoints(cleanDLL); err != nil {
+		return "", err
+	}
+	progFiles := strings.TrimSpace(os.Getenv("ProgramFiles"))
+	if progFiles == "" {
+		progFiles = `C:\Program Files`
+	}
+	allowedTier2 := strings.ToLower(filepath.Clean(filepath.Join(progFiles, "Tier2Support"))) + `\`
+	allowedSys32 := strings.ToLower(filepath.Clean(filepath.Join(getSystemWindowsDir(), "System32"))) + `\`
+	lowerDLL := strings.ToLower(cleanDLL)
+	if !strings.HasPrefix(lowerDLL, allowedTier2) && !strings.HasPrefix(lowerDLL, allowedSys32) {
+		return "", fmt.Errorf("Credential Provider DLL must reside under %q or %q", allowedTier2, allowedSys32)
+	}
+	info, err := os.Lstat(cleanDLL)
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("Credential Provider DLL not found or not a regular file at %q", cleanDLL)
+	}
+	return cleanDLL, nil
 }
 
 func isUACCredProviderInstalled() bool {
-	k1, err := registry.OpenKey(registry.LOCAL_MACHINE, uacCredProviderRegKey, registry.QUERY_VALUE)
+	k1, err := registry.OpenKey(registry.LOCAL_MACHINE, uacCredProviderRegKey, registry.QUERY_VALUE|registry.WOW64_64KEY)
 	if err != nil {
 		return false
 	}
 	_ = k1.Close()
 
-	k2, err := registry.OpenKey(registry.LOCAL_MACHINE, uacInprocServerRegKey, registry.QUERY_VALUE)
+	k2, err := registry.OpenKey(registry.LOCAL_MACHINE, uacInprocServerRegKey, registry.QUERY_VALUE|registry.WOW64_64KEY)
 	if err != nil {
 		return false
 	}
@@ -277,29 +422,33 @@ func isUACCredProviderInstalled() bool {
 	if err != nil || strings.TrimSpace(dllPath) == "" {
 		return false
 	}
-	info, stErr := os.Stat(filepath.Clean(dllPath))
-	return stErr == nil && !info.IsDir()
+	_, vErr := validateCredProviderDLLPath(dllPath)
+	return vErr == nil
 }
 
-// InstallUACCredProvider registers Tier2CredProvider.dll in HKLM for CPUS_CREDUI UAC prompts.
+// InstallUACCredProvider registers a verified Tier2CredProvider.dll in HKLM (64-bit view) for CPUS_CREDUI UAC prompts.
 func InstallUACCredProvider(dllPath string) error {
-	cleanDLL := filepath.Clean(strings.TrimSpace(dllPath))
-	if cleanDLL == "" {
-		return fmt.Errorf("path to Tier2CredProvider.dll is required")
+	cleanDLL, err := validateCredProviderDLLPath(dllPath)
+	if err != nil {
+		return err
 	}
-	info, err := os.Stat(cleanDLL)
-	if err != nil || info.IsDir() {
-		return fmt.Errorf("Credential Provider DLL not found at %q", cleanDLL)
+	if err := VerifyAuthenticode(cleanDLL, ""); err != nil {
+		return fmt.Errorf("Credential Provider DLL Authenticode verification failed: %w", err)
 	}
 
-	clsidKey, _, err := registry.CreateKey(registry.LOCAL_MACHINE, uacCLSIDRegKey, registry.SET_VALUE)
+	clsidKey, _, err := registry.CreateKey(registry.LOCAL_MACHINE, uacCLSIDRegKey, registry.SET_VALUE|registry.WOW64_64KEY)
 	if err != nil {
 		return fmt.Errorf("creating CLSID registry key: %w", err)
 	}
-	_ = clsidKey.SetStringValue("", "Tier2 Support PAM UAC Credential Provider")
-	_ = clsidKey.Close()
+	if err := clsidKey.SetStringValue("", "Tier2 Support PAM UAC Credential Provider"); err != nil {
+		_ = clsidKey.Close()
+		return fmt.Errorf("setting CLSID display name: %w", err)
+	}
+	if err := clsidKey.Close(); err != nil {
+		return fmt.Errorf("closing CLSID registry key: %w", err)
+	}
 
-	inprocKey, _, err := registry.CreateKey(registry.LOCAL_MACHINE, uacInprocServerRegKey, registry.SET_VALUE)
+	inprocKey, _, err := registry.CreateKey(registry.LOCAL_MACHINE, uacInprocServerRegKey, registry.SET_VALUE|registry.WOW64_64KEY)
 	if err != nil {
 		return fmt.Errorf("creating InprocServer32 registry key: %w", err)
 	}
@@ -311,9 +460,11 @@ func InstallUACCredProvider(dllPath string) error {
 		_ = inprocKey.Close()
 		return fmt.Errorf("setting ThreadingModel: %w", err)
 	}
-	_ = inprocKey.Close()
+	if err := inprocKey.Close(); err != nil {
+		return fmt.Errorf("closing InprocServer32 registry key: %w", err)
+	}
 
-	cpKey, _, err := registry.CreateKey(registry.LOCAL_MACHINE, uacCredProviderRegKey, registry.SET_VALUE)
+	cpKey, _, err := registry.CreateKey(registry.LOCAL_MACHINE, uacCredProviderRegKey, registry.SET_VALUE|registry.WOW64_64KEY)
 	if err != nil {
 		return fmt.Errorf("registering Credential Provider key: %w", err)
 	}
@@ -321,7 +472,9 @@ func InstallUACCredProvider(dllPath string) error {
 		_ = cpKey.Close()
 		return fmt.Errorf("setting Credential Provider display name: %w", err)
 	}
-	_ = cpKey.Close()
+	if err := cpKey.Close(); err != nil {
+		return fmt.Errorf("closing Credential Provider registry key: %w", err)
+	}
 	return nil
 }
 
@@ -329,6 +482,10 @@ func InstallUACCredProvider(dllPath string) error {
 func UninstallUACCredProvider() error {
 	var firstErr error
 	for _, keyPath := range []string{uacCredProviderRegKey, uacInprocServerRegKey, uacCLSIDRegKey} {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.QUERY_VALUE|registry.WOW64_64KEY)
+		if err == nil {
+			_ = k.Close()
+		}
 		if err := registry.DeleteKey(registry.LOCAL_MACHINE, keyPath); err != nil && !errors.Is(err, registry.ErrNotExist) {
 			if firstErr == nil {
 				firstErr = err
@@ -445,7 +602,7 @@ func RunUACTypeWorker(r io.Reader, w io.Writer) int {
 	}
 
 	origDesk, _, _ := procGetThreadDesktop.Call(uintptr(windows.GetCurrentThreadId()))
-	hDesk, _, openErr := procOpenInputDesktop.Call(0, 0, uintptr(desktopAllAccess))
+	hDesk, _, openErr := procOpenInputDesktop.Call(0, 0, uintptr(desktopGUIRights))
 	if hDesk == 0 {
 		return writeResult(uacTypeWorkerOutput{
 			OK:    false,
@@ -468,6 +625,7 @@ func RunUACTypeWorker(r io.Reader, w io.Writer) int {
 		})
 	}
 
+	sysRoot := getSystemWindowsDir()
 	desktopName := queryDesktopName(hDesk)
 	hwnd, _, _ := procGetForegroundWindow.Call()
 	if hwnd == 0 {
@@ -487,7 +645,7 @@ func RunUACTypeWorker(r io.Reader, w io.Writer) int {
 		})
 	}
 
-	if !isAllowedUACForegroundPath(exePath, os.Getenv("SystemRoot"), desktopName, in.AllowLogonUI, in.LogonUIOnly) {
+	if !isAllowedUACForegroundPath(exePath, sysRoot, desktopName, in.AllowLogonUI, in.LogonUIOnly) {
 		base := filepath.Base(exePath)
 		if base == "" || base == "." {
 			base = "unknown"
@@ -497,6 +655,22 @@ func RunUACTypeWorker(r io.Reader, w io.Writer) int {
 			Code:  protocol.ErrCodeUACNotActive,
 			Error: fmt.Sprintf("No active Windows UAC prompt is focused (active window: %s on desktop %s). Click inside the UAC Password field first.", base, desktopName),
 		})
+	}
+
+	if rBlk, _, _ := procBlockInput.Call(1); rBlk != 0 {
+		defer func() { _, _, _ = procBlockInput.Call(0) }()
+	}
+	recheckFG := func() error {
+		curHWND, _, _ := procGetForegroundWindow.Call()
+		if curHWND != hwnd {
+			return errors.New("foreground window changed during credential typing; aborted")
+		}
+		curDesk := queryDesktopName(hDesk)
+		curPath, pErr := queryWindowProcessPath(curHWND)
+		if pErr != nil || !isAllowedUACForegroundPath(curPath, sysRoot, curDesk, in.AllowLogonUI, in.LogonUIOnly) {
+			return errors.New("active UAC window or desktop changed during credential typing; aborted")
+		}
+		return nil
 	}
 
 	releaseStuckModifiers()
@@ -510,25 +684,34 @@ func RunUACTypeWorker(r io.Reader, w io.Writer) int {
 				Error: "PAM username is required for username_and_password mode",
 			})
 		}
+		if err := recheckFG(); err != nil {
+			return writeResult(uacTypeWorkerOutput{OK: false, Code: "ERR_UAC_TYPE_FAILED", Error: err.Error()})
+		}
 		if err := sendCtrlA(); err != nil {
 			return writeResult(uacTypeWorkerOutput{OK: false, Code: "ERR_UAC_TYPE_FAILED", Error: err.Error()})
 		}
 		time.Sleep(20 * time.Millisecond)
+		if err := recheckFG(); err != nil {
+			return writeResult(uacTypeWorkerOutput{OK: false, Code: "ERR_UAC_TYPE_FAILED", Error: err.Error()})
+		}
 		if err := sendVirtualKey(vkBack); err != nil {
 			return writeResult(uacTypeWorkerOutput{OK: false, Code: "ERR_UAC_TYPE_FAILED", Error: err.Error()})
 		}
 		time.Sleep(20 * time.Millisecond)
-		if err := sendUnicodeText(acct, hwnd); err != nil {
+		if err := sendUnicodeTextChecked(acct, recheckFG); err != nil {
 			return writeResult(uacTypeWorkerOutput{OK: false, Code: "ERR_UAC_TYPE_FAILED", Error: err.Error()})
 		}
 		time.Sleep(30 * time.Millisecond)
+		if err := recheckFG(); err != nil {
+			return writeResult(uacTypeWorkerOutput{OK: false, Code: "ERR_UAC_TYPE_FAILED", Error: err.Error()})
+		}
 		if err := sendVirtualKey(vkTab); err != nil {
 			return writeResult(uacTypeWorkerOutput{OK: false, Code: "ERR_UAC_TYPE_FAILED", Error: err.Error()})
 		}
 		time.Sleep(45 * time.Millisecond)
 	}
 
-	if err := sendUnicodeText(in.Password, hwnd); err != nil {
+	if err := sendUnicodeTextChecked(in.Password, recheckFG); err != nil {
 		return writeResult(uacTypeWorkerOutput{
 			OK:    false,
 			Code:  "ERR_UAC_TYPE_FAILED",
@@ -629,19 +812,20 @@ func sendCtrlA() error {
 	return dispatchSendInput(events)
 }
 
-func sendUnicodeText(text string, expectedHWND uintptr) error {
+func sendUnicodeTextChecked(text string, recheck func() error) error {
 	if text == "" {
 		return nil
 	}
-	u16 := utf16.Encode([]rune(text))
+	runes := []rune(text)
+	defer clear(runes)
+	u16 := utf16.Encode(runes)
 	defer clear(u16)
 
 	const chunkSize = 16
 	for i := 0; i < len(u16); i += chunkSize {
-		if expectedHWND != 0 {
-			curHWND, _, _ := procGetForegroundWindow.Call()
-			if curHWND != expectedHWND {
-				return errors.New("foreground window changed during credential typing; aborted")
+		if recheck != nil {
+			if err := recheck(); err != nil {
+				return err
 			}
 		}
 		end := i + chunkSize

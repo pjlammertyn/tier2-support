@@ -196,6 +196,9 @@ func main() {
 	case "--grant-desktop-sid":
 		os.Exit(agent.RunGrantDesktopSID(os.Args[2:]))
 
+	case "--revoke-desktop-sid":
+		os.Exit(agent.RunRevokeDesktopSID(os.Args[2:]))
+
 	case "--ui-banner":
 		fs := flag.NewFlagSet("--ui-banner", flag.ExitOnError)
 		tech := fs.String("tech", "", "Technician name")

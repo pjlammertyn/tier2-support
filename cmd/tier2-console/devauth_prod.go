@@ -17,6 +17,8 @@ func registerDevAuthFlags() *devAuthFlags { return &devAuthFlags{} }
 
 func (f *devAuthFlags) insecureHTTP() bool { return false }
 
+func requirePersistentSessionSecret() bool { return true }
+
 func configureDevAuth(
 	_ context.Context,
 	_ *console.Store,

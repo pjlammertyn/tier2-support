@@ -14,6 +14,7 @@ func FuzzDecodeUDPFrame(f *testing.F) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	f.Add(EncodeUDPFrame(FrameTypeRegister, id, key, EncodeRegisterPayload(time.Unix(1700000000, 0).UTC())))
 	f.Add(EncodeUDPFrame(FrameTypeMedia, id, key, EncodeMediaPayload(1, []byte("rtp"))))
+	f.Add(EncodeUDPFrame(FrameTypeMediaC2A, id, key, EncodeMediaPayload(1, []byte("rtp"))))
 	f.Add([]byte{})
 	f.Add([]byte("T2SP"))
 	f.Add(make([]byte, T2SPHeaderSize))
@@ -27,7 +28,7 @@ func FuzzDecodeUDPFrame(f *testing.F) {
 		switch frame.Type {
 		case FrameTypeRegister:
 			_, _ = DecodeRegisterTimestamp(frame.Payload)
-		case FrameTypeMedia:
+		case FrameTypeMedia, FrameTypeMediaC2A:
 			_, _, _ = DecodeMediaPayload(frame.Payload)
 		}
 	})

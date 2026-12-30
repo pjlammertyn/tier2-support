@@ -3,7 +3,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +32,7 @@ type RelayClient struct {
 	lastMediaNano   atomic.Int64
 	outboundSeq     atomic.Uint64
 	expectedBinPath string
+	activeHMACKey   []byte
 }
 
 // SetExpectedTailRemotePath configures the verified tailremote.exe image path used to validate UDP relay targets.
@@ -87,6 +87,13 @@ type udpLocalConn interface {
 func (r *RelayClient) SpliceLoopbackHTTP(stream net.Conn) {
 	defer func() { _ = stream.Close() }()
 	if err := ValidateLoopbackOnlyAddress(TailRemoteLoopbackAddr); err != nil {
+		return
+	}
+	r.mu.Lock()
+	expectedBin := r.expectedBinPath
+	r.mu.Unlock()
+	if err := verifyLoopbackTCPOwner(7444, expectedBin); err != nil {
+		slog.Warn("refusing loopback HTTP splice; TCP 7444 owner verification failed", "error", err)
 		return
 	}
 	localConn, err := net.DialTimeout("tcp", TailRemoteLoopbackAddr, 5*time.Second)
@@ -163,10 +170,7 @@ func (r *RelayClient) StartUDPRelay(parent context.Context, sessionID, hmacKeyHe
 		return err
 	}
 	hmacKey := []byte(hmacKeyHex)
-	if decoded, decErr := hex.DecodeString(hmacKeyHex); decErr == nil && len(decoded) >= 16 {
-		// Console uses the hex string bytes directly or raw bytes consistently; keep raw string bytes to match Relay.RegisterSession.
-		_ = decoded
-	}
+	defer clear(hmacKey)
 
 	remoteUDP, err := net.ResolveUDPAddr("udp", consoleUDPAddr)
 	if err != nil {
@@ -175,6 +179,12 @@ func (r *RelayClient) StartUDPRelay(parent context.Context, sessionID, hmacKeyHe
 	localUDP, err := net.ResolveUDPAddr("udp4", localTarget)
 	if err != nil {
 		return fmt.Errorf("resolving loopback tailrtc %q: %w", localTarget, err)
+	}
+	r.mu.Lock()
+	expectedBin := r.expectedBinPath
+	r.mu.Unlock()
+	if err := verifyLoopbackUDPOwner(localUDP.IP, tailRTCPort, expectedBin); err != nil {
+		return fmt.Errorf("initial TailRTC UDP target port %d rejected: %w", tailRTCPort, err)
 	}
 
 	consoleConn, err := net.DialUDP("udp", nil, remoteUDP)
@@ -206,16 +216,32 @@ func (r *RelayClient) startUDPRelayWithConns(
 	r.outboundSeq.Store(0)
 	var inboundReplay protocol.ReplayWindow
 	ctx, cancel := context.WithCancel(parent)
+	keyCopy := append([]byte(nil), hmacKey...)
 	r.mu.Lock()
 	r.activeCancel = cancel
 	r.activeSessID = sessionID
+	r.activeHMACKey = keyCopy
 	r.primaryTarget = initialTarget
 	r.fallbackTarget = nil
 	r.lockedTarget = nil
 	r.mu.Unlock()
 
+	getKey := func() []byte {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.activeSessID != sessionID || len(r.activeHMACKey) == 0 {
+			return nil
+		}
+		return append([]byte(nil), r.activeHMACKey...)
+	}
+
 	sendRegister := func() {
-		pkt := protocol.EncodeUDPFrame(protocol.FrameTypeRegister, uuidBytes, hmacKey, protocol.EncodeRegisterPayload(time.Now().UTC()))
+		k := getKey()
+		if len(k) == 0 {
+			return
+		}
+		defer clear(k)
+		pkt := protocol.EncodeUDPFrame(protocol.FrameTypeRegister, uuidBytes, k, protocol.EncodeRegisterPayload(time.Now().UTC()))
 		_, _ = consoleConn.Write(pkt)
 	}
 	sendRegister()
@@ -226,6 +252,8 @@ func (r *RelayClient) startUDPRelayWithConns(
 		_ = localConn.Close()
 		r.mu.Lock()
 		if r.activeSessID == sessionID {
+			clear(r.activeHMACKey)
+			r.activeHMACKey = nil
 			r.activeSessID = ""
 			r.activeCancel = nil
 			r.primaryTarget = nil
@@ -261,14 +289,20 @@ func (r *RelayClient) startUDPRelayWithConns(
 				continue
 			}
 			frame, err := protocol.DecodeUDPFrame(buf[:n])
-			if err != nil || frame.SessionUUID != uuidBytes || frame.Type != protocol.FrameTypeMedia {
+			if err != nil || frame.SessionUUID != uuidBytes || frame.Type != protocol.FrameTypeMediaC2A {
 				continue
 			}
-			if err := frame.VerifyHMAC(hmacKey); err != nil {
+			k := getKey()
+			if len(k) == 0 {
+				continue
+			}
+			vErr := frame.VerifyHMAC(k)
+			clear(k)
+			if vErr != nil {
 				continue
 			}
 			seq, media, dErr := protocol.DecodeMediaPayload(frame.Payload)
-			if dErr != nil || len(media) == 0 || !inboundReplay.Accept(seq) {
+			if dErr != nil || len(media) == 0 || len(media) > protocol.MaxUDPMediaPayloadBytes || !inboundReplay.Accept(seq) {
 				continue
 			}
 			r.lastMediaNano.Store(time.Now().UnixNano())
@@ -302,7 +336,7 @@ func (r *RelayClient) startUDPRelayWithConns(
 				}
 				continue
 			}
-			if n == 0 || srcAddr == nil {
+			if n == 0 || n > protocol.MaxUDPMediaPayloadBytes || srcAddr == nil {
 				continue
 			}
 
@@ -336,9 +370,14 @@ func (r *RelayClient) startUDPRelayWithConns(
 			}
 			r.lastMediaNano.Store(time.Now().UnixNano())
 
+			k := getKey()
+			if len(k) == 0 {
+				continue
+			}
 			seq := r.outboundSeq.Add(1)
 			wrapped := protocol.EncodeMediaPayload(seq, buf[:n])
-			framed := protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, hmacKey, wrapped)
+			framed := protocol.EncodeUDPFrame(protocol.FrameTypeMedia, uuidBytes, k, wrapped)
+			clear(k)
 			_, _ = consoleConn.Write(framed)
 		}
 	}()
@@ -349,15 +388,13 @@ func (r *RelayClient) UpdateUDPRelayTarget(sessionID, targetIP string, targetPor
 	if targetPort < 1024 || targetPort > 65535 {
 		return fmt.Errorf("invalid TailRTC UDP port %d", targetPort)
 	}
+	loopbackTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: targetPort}
 	r.mu.Lock()
 	expectedBin := r.expectedBinPath
 	r.mu.Unlock()
-	if expectedBin != "" {
-		if err := verifyLoopbackUDPOwner(targetPort, expectedBin); err != nil {
-			return fmt.Errorf("TailRTC UDP target port %d rejected: %w", targetPort, err)
-		}
+	if err := verifyLoopbackUDPOwner(loopbackTarget.IP, targetPort, expectedBin); err != nil {
+		return fmt.Errorf("TailRTC UDP target port %d rejected: %w", targetPort, err)
 	}
-	loopbackTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: targetPort}
 	var altTarget *net.UDPAddr
 	if cleanIP := strings.TrimSpace(targetIP); cleanIP != "" && cleanIP != TailRemoteLoopbackHost && isLocalInterfaceIPv4(cleanIP) {
 		if ip := net.ParseIP(cleanIP); ip != nil {
@@ -388,6 +425,8 @@ func (r *RelayClient) StopUDPRelay() {
 	r.lastMediaNano.Store(0)
 	r.mu.Lock()
 	cancel := r.activeCancel
+	clear(r.activeHMACKey)
+	r.activeHMACKey = nil
 	r.activeCancel = nil
 	r.activeSessID = ""
 	r.primaryTarget = nil

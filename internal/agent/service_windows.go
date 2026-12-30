@@ -70,6 +70,10 @@ func (ws *windowsService) Execute(args []string, r <-chan svc.ChangeRequest, cha
 				if c.EventType == 6 || c.EventType == 7 {
 					ws.agent.TerminateAttendedOnLockOrLogoff()
 				}
+				// WTS_SESSION_LOGON (5) or WTS_SESSION_UNLOCK (8) re-checks unattended session approver guard.
+				if c.EventType == 5 || c.EventType == 8 {
+					ws.agent.CheckActiveUnattendedUser()
+				}
 				// Push an immediate heartbeat on LOGON (5), LOGOFF (6), LOCK (7), or UNLOCK (8).
 				if c.EventType == 5 || c.EventType == 6 || c.EventType == 7 || c.EventType == 8 {
 					go ws.agent.TriggerHeartbeat(ctx)
@@ -106,20 +110,23 @@ func monitorPostUpdateRollback(ctx context.Context, a *Agent) {
 			if !a.IsHealthy() {
 				thumb := ""
 				if a != nil && a.cfg != nil {
-					thumb = a.cfg.TailRemote.ExpectedSignerThumbprint
+					thumb = a.cfg.Updates.ExpectedAgentSignerThumbprint
 				}
-				if thumb != "" {
-					if vErr := VerifyAuthenticode(oldPath, thumb); vErr != nil {
-						return
-					}
+				if thumb == "" {
+					return
+				}
+				if vErr := VerifyAuthenticode(oldPath, thumb); vErr != nil {
+					return
 				}
 				failedPath := exePath + ".failed"
 				_ = os.Remove(failedPath)
 				if err := os.Rename(exePath, failedPath); err == nil {
-					if err := os.Rename(oldPath, exePath); err == nil {
-						_ = os.Remove(failedPath)
-						os.Exit(43)
+					if err := os.Rename(oldPath, exePath); err != nil {
+						_ = os.Rename(failedPath, exePath)
+						return
 					}
+					_ = os.Remove(failedPath)
+					os.Exit(43)
 				}
 			}
 			return

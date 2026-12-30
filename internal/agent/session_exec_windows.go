@@ -4,11 +4,13 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,14 +54,66 @@ func RegisterIntegrityGate(exePath, expectedSHA256, expectedThumbprint string) {
 	}
 }
 
-func checkRegisteredIntegrityGate(exePath string) error {
+func checkRegisteredIntegrityGateLocked(exePath string) (windows.Handle, error) {
 	integrityGateMu.RLock()
 	spec, ok := pinnedGateHashes[strings.ToLower(filepath.Clean(exePath))]
 	integrityGateMu.RUnlock()
 	if !ok {
-		return nil
+		return 0, nil
 	}
-	return VerifyBinaryIntegrity(exePath, spec.expectedSHA256, spec.expectedThumbprint)
+	return VerifyBinaryIntegrityLocked(exePath, spec.expectedSHA256, spec.expectedThumbprint)
+}
+
+func createHandleListAttr(handles ...windows.Handle) ([]byte, uintptr, []windows.Handle, func(), error) {
+	filtered := make([]windows.Handle, 0, len(handles))
+	for _, h := range handles {
+		if h == 0 || h == windows.InvalidHandle {
+			continue
+		}
+		dup := false
+		for _, prev := range filtered {
+			if prev == h {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			filtered = append(filtered, h)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, 0, nil, func() {}, nil
+	}
+	var attrSize uintptr
+	_, _, _ = procInitProcThreadAttrList.Call(0, 1, 0, uintptr(unsafe.Pointer(&attrSize)))
+	if attrSize == 0 {
+		return nil, 0, nil, nil, fmt.Errorf("InitializeProcThreadAttributeList size=0")
+	}
+	attrBuf := make([]byte, attrSize)
+	attrPtr := uintptr(unsafe.Pointer(&attrBuf[0]))
+	ok, _, initErr := procInitProcThreadAttrList.Call(attrPtr, 1, 0, uintptr(unsafe.Pointer(&attrSize)))
+	if ok == 0 {
+		return nil, 0, nil, nil, fmt.Errorf("InitializeProcThreadAttributeList: %w", initErr)
+	}
+	ok, _, updErr := procUpdateProcThreadAttr.Call(
+		attrPtr,
+		0,
+		windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+		uintptr(unsafe.Pointer(&filtered[0])),
+		uintptr(len(filtered))*unsafe.Sizeof(filtered[0]),
+		0,
+		0,
+	)
+	if ok == 0 {
+		_, _, _ = procDeleteProcThreadAttrList.Call(attrPtr)
+		return nil, 0, nil, nil, fmt.Errorf("UpdateProcThreadAttribute(HANDLE_LIST): %w", updErr)
+	}
+	cleanup := func() {
+		_, _, _ = procDeleteProcThreadAttrList.Call(attrPtr)
+		runtime.KeepAlive(filtered)
+		runtime.KeepAlive(attrBuf)
+	}
+	return attrBuf, attrPtr, filtered, cleanup, nil
 }
 
 type lockedBuffer struct {
@@ -87,7 +141,12 @@ func RunInActiveUserSession(exePath string, args []string) (string, string, erro
 
 // RunInActiveUserSessionWithInput executes exePath inside WinSta0\Default and optionally feeds stdinData.
 func RunInActiveUserSessionWithInput(exePath string, args []string, stdinData []byte) (string, string, error) {
-	return runWithSpawn(exePath, func() (windows.ProcessInformation, windows.Handle, windows.Handle, error) {
+	return RunInActiveUserSessionWithContext(context.Background(), exePath, args, stdinData)
+}
+
+// RunInActiveUserSessionWithContext executes exePath inside WinSta0\Default and terminates it if ctx is cancelled.
+func RunInActiveUserSessionWithContext(ctx context.Context, exePath string, args []string, stdinData []byte) (string, string, error) {
+	return runWithSpawnContext(ctx, exePath, func() (windows.ProcessInformation, windows.Handle, windows.Handle, error) {
 		return spawnInUserSession(exePath, args, true, stdinData)
 	})
 }
@@ -106,12 +165,29 @@ func RunInConsoleSessionAsSystemWithInput(exePath string, args []string, stdinDa
 	})
 }
 
+const maxSpawnOutputBytes = 1 << 20 // 1 MiB cap per helper stream
+const maxSpawnWaitTimeout = 60 * time.Second
+
+func (b *lockedBuffer) Scrub() {
+	b.mu.Lock()
+	clear(b.buf.Bytes())
+	b.buf.Reset()
+	b.mu.Unlock()
+}
+
 func runWithSpawn(exePath string, spawn func() (windows.ProcessInformation, windows.Handle, windows.Handle, error)) (string, string, error) {
-	if err := checkRegisteredIntegrityGate(exePath); err != nil {
+	return runWithSpawnContext(context.Background(), exePath, spawn)
+}
+
+func runWithSpawnContext(ctx context.Context, exePath string, spawn func() (windows.ProcessInformation, windows.Handle, windows.Handle, error)) (string, string, error) {
+	lockHandle, err := checkRegisteredIntegrityGateLocked(exePath)
+	if err != nil {
 		return "", "", fmt.Errorf("INTEGRITY_VIOLATION: %w", err)
 	}
-
 	pi, outRead, errRead, err := spawn()
+	if lockHandle != 0 {
+		_ = windows.CloseHandle(lockHandle)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -120,24 +196,45 @@ func runWithSpawn(exePath string, spawn func() (windows.ProcessInformation, wind
 		_ = windows.CloseHandle(pi.Thread)
 	}()
 
+	outFile := os.NewFile(uintptr(outRead), "stdout")
+	errFile := os.NewFile(uintptr(errRead), "stderr")
 	var stdoutBuf, stderrBuf lockedBuffer
-	defer func() { clear(stdoutBuf.buf.Bytes()) }()
+	defer stdoutBuf.Scrub()
+	defer stderrBuf.Scrub()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		f := os.NewFile(uintptr(outRead), "stdout")
-		_, _ = io.Copy(&stdoutBuf, f)
-		_ = f.Close()
+		_, _ = io.Copy(&stdoutBuf, io.LimitReader(outFile, maxSpawnOutputBytes))
+		_ = outFile.Close()
 	}()
 	go func() {
 		defer wg.Done()
-		f := os.NewFile(uintptr(errRead), "stderr")
-		_, _ = io.Copy(&stderrBuf, f)
-		_ = f.Close()
+		_, _ = io.Copy(&stderrBuf, io.LimitReader(errFile, maxSpawnOutputBytes))
+		_ = errFile.Close()
 	}()
 
-	_, waitErr := windows.WaitForSingleObject(pi.Process, windows.INFINITE)
+	waitDone := make(chan struct{})
+	var waitStatus uint32
+	var waitErr error
+	go func() {
+		waitStatus, waitErr = windows.WaitForSingleObject(pi.Process, uint32(maxSpawnWaitTimeout/time.Millisecond))
+		close(waitDone)
+	}()
+
+	cancelled := false
+	select {
+	case <-waitDone:
+	case <-ctx.Done():
+		cancelled = true
+		_ = windows.TerminateProcess(pi.Process, 1)
+		<-waitDone
+	}
+	timedOut := !cancelled && waitStatus == uint32(windows.WAIT_TIMEOUT)
+	if timedOut {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_, _ = windows.WaitForSingleObject(pi.Process, 2000)
+	}
 	// Bound post-exit pipe draining in case a detached grandchild inherited stdout/stderr handles.
 	wgDone := make(chan struct{})
 	go func() {
@@ -149,8 +246,16 @@ func runWithSpawn(exePath string, spawn func() (windows.ProcessInformation, wind
 	case <-wgDone:
 		drainTimer.Stop()
 	case <-drainTimer.C:
+		_ = outFile.Close()
+		_ = errFile.Close()
 	}
 
+	if cancelled {
+		return stdoutBuf.String(), stderrBuf.String(), ctx.Err()
+	}
+	if timedOut {
+		return stdoutBuf.String(), stderrBuf.String(), fmt.Errorf("process timed out after %s", maxSpawnWaitTimeout)
+	}
 	if waitErr != nil {
 		return stdoutBuf.String(), stderrBuf.String(), waitErr
 	}
@@ -270,75 +375,118 @@ func spawnWithPrimaryToken(primaryToken windows.Token, exePath string, args []st
 		return pi, 0, 0, err
 	}
 
-	si := windows.StartupInfo{
-		Cb:      uint32(unsafe.Sizeof(windows.StartupInfo{})),
-		Desktop: desktopPtr,
+	siEx := startupInfoExW{
+		StartupInfo: windows.StartupInfo{
+			Cb:      uint32(unsafe.Sizeof(startupInfoExW{})),
+			Desktop: desktopPtr,
+		},
 	}
 
 	var outRead, outWrite, errRead, errWrite windows.Handle
 	var inRead, inWrite windows.Handle
+	var inheritable []windows.Handle
 	inheritHandles := false
 	sa := windows.SecurityAttributes{
 		Length:        uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		InheritHandle: 1,
 	}
+	closeChildEnds := func() {
+		if capturePipes {
+			_ = windows.CloseHandle(outWrite)
+			_ = windows.CloseHandle(errWrite)
+			outWrite, errWrite = 0, 0
+		}
+		if len(stdinData) > 0 {
+			_ = windows.CloseHandle(inRead)
+			inRead = 0
+		}
+	}
+	closeParentEnds := func() {
+		if capturePipes {
+			_ = windows.CloseHandle(outRead)
+			_ = windows.CloseHandle(errRead)
+			outRead, errRead = 0, 0
+		}
+		if len(stdinData) > 0 {
+			_ = windows.CloseHandle(inWrite)
+			inWrite = 0
+		}
+	}
+
 	spawnPipeMu.Lock()
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			spawnPipeMu.Unlock()
+		}
+	}
+	defer unlock()
+
 	if capturePipes {
 		if err := windows.CreatePipe(&outRead, &outWrite, &sa, 0); err != nil {
-			spawnPipeMu.Unlock()
 			return pi, 0, 0, fmt.Errorf("CreatePipe stdout: %w", err)
 		}
 		if err := windows.CreatePipe(&errRead, &errWrite, &sa, 0); err != nil {
 			_ = windows.CloseHandle(outRead)
 			_ = windows.CloseHandle(outWrite)
-			spawnPipeMu.Unlock()
 			return pi, 0, 0, fmt.Errorf("CreatePipe stderr: %w", err)
 		}
 		_ = windows.SetHandleInformation(outRead, windows.HANDLE_FLAG_INHERIT, 0)
 		_ = windows.SetHandleInformation(errRead, windows.HANDLE_FLAG_INHERIT, 0)
-		si.Flags = windows.STARTF_USESTDHANDLES
-		si.StdOutput = outWrite
-		si.StdErr = errWrite
+		siEx.StartupInfo.Flags = windows.STARTF_USESTDHANDLES
+		siEx.StartupInfo.StdOutput = outWrite
+		siEx.StartupInfo.StdErr = errWrite
+		inheritable = append(inheritable, outWrite, errWrite)
 		inheritHandles = true
 	}
 	if len(stdinData) > 0 {
 		if err := windows.CreatePipe(&inRead, &inWrite, &sa, 0); err != nil {
 			if capturePipes {
-				_ = windows.CloseHandle(outRead)
-				_ = windows.CloseHandle(outWrite)
-				_ = windows.CloseHandle(errRead)
-				_ = windows.CloseHandle(errWrite)
+				closeParentEnds()
+				closeChildEnds()
 			}
-			spawnPipeMu.Unlock()
 			return pi, 0, 0, fmt.Errorf("CreatePipe stdin: %w", err)
 		}
 		_ = windows.SetHandleInformation(inWrite, windows.HANDLE_FLAG_INHERIT, 0)
-		si.Flags |= windows.STARTF_USESTDHANDLES
-		si.StdInput = inRead
+		siEx.StartupInfo.Flags |= windows.STARTF_USESTDHANDLES
+		siEx.StartupInfo.StdInput = inRead
+		inheritable = append(inheritable, inRead)
 		inheritHandles = true
 	}
 
+	exePtr, err := windows.UTF16PtrFromString(filepath.Clean(exePath))
+	if err != nil {
+		closeParentEnds()
+		closeChildEnds()
+		return pi, 0, 0, err
+	}
 	cmdLineStr := buildWindowsCommandLine(exePath, args)
 	cmdLinePtr, err := windows.UTF16PtrFromString(cmdLineStr)
 	if err != nil {
-		if capturePipes {
-			_ = windows.CloseHandle(outRead)
-			_ = windows.CloseHandle(outWrite)
-			_ = windows.CloseHandle(errRead)
-			_ = windows.CloseHandle(errWrite)
-		}
-		if len(stdinData) > 0 {
-			_ = windows.CloseHandle(inRead)
-			_ = windows.CloseHandle(inWrite)
-		}
-		spawnPipeMu.Unlock()
+		closeParentEnds()
+		closeChildEnds()
 		return pi, 0, 0, err
 	}
 
-	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW)
+	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW | windows.EXTENDED_STARTUPINFO_PRESENT)
+	attrBuf, attrPtr, handleList, cleanupAttr, attrErr := createHandleListAttr(inheritable...)
+	if attrErr != nil {
+		closeParentEnds()
+		closeChildEnds()
+		return pi, 0, 0, attrErr
+	}
+	defer cleanupAttr()
+	siEx.AttributeList = attrPtr
+
+	if !inheritHandles {
+		siEx.StartupInfo.Cb = uint32(unsafe.Sizeof(windows.StartupInfo{}))
+		flags &^= windows.EXTENDED_STARTUPINFO_PRESENT
+	}
+
 	err = windows.CreateProcessAsUser(
 		primaryToken,
-		nil,
+		exePtr,
 		cmdLinePtr,
 		nil,
 		nil,
@@ -346,26 +494,16 @@ func spawnWithPrimaryToken(primaryToken windows.Token, exePath string, args []st
 		flags,
 		(*uint16)(envBlock),
 		nil,
-		&si,
+		&siEx.StartupInfo,
 		&pi,
 	)
-	spawnPipeMu.Unlock()
+	runtime.KeepAlive(handleList)
+	runtime.KeepAlive(attrBuf)
+	closeChildEnds()
+	unlock()
 
-	if capturePipes {
-		_ = windows.CloseHandle(outWrite)
-		_ = windows.CloseHandle(errWrite)
-	}
-	if len(stdinData) > 0 {
-		_ = windows.CloseHandle(inRead)
-	}
 	if err != nil {
-		if capturePipes {
-			_ = windows.CloseHandle(outRead)
-			_ = windows.CloseHandle(errRead)
-		}
-		if len(stdinData) > 0 {
-			_ = windows.CloseHandle(inWrite)
-		}
+		closeParentEnds()
 		return pi, 0, 0, fmt.Errorf("CreateProcessAsUser: %w", err)
 	}
 	if len(stdinData) > 0 {
